@@ -1,3 +1,5 @@
+import { degradationFor } from './webrtc.js';
+
 export class RelayPublisher {
   #room;
   #sdk;
@@ -13,7 +15,9 @@ export class RelayPublisher {
     if (!session?.token || new URL(session.url).protocol !== 'wss:') throw new Error('The server did not return a secure media endpoint.');
     this.#sdk = await this.#load();
     const { Room, RoomEvent } = this.#sdk;
-    const room = new Room({ adaptiveStream: true, dynacast: true, disconnectOnPageLeave: true });
+    // No dynacast: it pauses the upload while nobody watches, so the first viewer of a session met a
+    // cold encoder and bandwidth estimate. A broadcast keeps its feed warm.
+    const room = new Room({ adaptiveStream: true, dynacast: false, disconnectOnPageLeave: true });
     for (const event of [RoomEvent.ParticipantConnected, RoomEvent.ParticipantDisconnected]) {
       if (event) room.on(event, () => this.#state('connected', this.viewers));
     }
@@ -28,7 +32,7 @@ export class RelayPublisher {
     this.#state('connected', this.viewers);
   }
 
-  async publish(stream, { bitrate, fps }) {
+  async publish(stream, { bitrate, fps, hint }) {
     if (!this.#room) return;
     await this.unpublish();
     const room = this.#room;
@@ -41,7 +45,12 @@ export class RelayPublisher {
         this.#tracks.push(track);
         await room.localParticipant.publishTrack(track, {
           source: track.kind === 'video' ? Track.Source.ScreenShare : Track.Source.ScreenShareAudio,
-          videoCodec: 'vp8', simulcast: false, videoEncoding: { maxBitrate: bitrate, maxFramerate: fps },
+          // LiveKit ignores videoEncoding for screen shares and falls back to 2.5 Mbps at 15 fps;
+          // screenShareEncoding is the option that carries the chosen quality (and its start bitrate).
+          videoCodec: 'vp8', simulcast: false,
+          screenShareEncoding: { maxBitrate: bitrate, maxFramerate: fps, priority: 'high' },
+          videoEncoding: { maxBitrate: bitrate, maxFramerate: fps, priority: 'high' },
+          degradationPreference: degradationFor(hint),
           audioPreset: { maxBitrate: 192_000 }, dtx: false, red: true, forceStereo: true
         });
         if (generation !== this.#generation || room !== this.#room) {

@@ -14,14 +14,22 @@ test('Internet publisher uses cloned tracks so disconnection cannot stop LAN cap
       async unpublishTrack(track, stop) { assert.equal(stop, false); }
     }
   };
-  const sdk = { Room: class { constructor() { return room; } }, RoomEvent: {}, Track: { Source: { ScreenShare: 'screen_share', ScreenShareAudio: 'screen_share_audio' } } };
+  let roomOptions;
+  const sdk = { Room: class { constructor(options) { roomOptions = options; return room; } }, RoomEvent: {}, Track: { Source: { ScreenShare: 'screen_share', ScreenShareAudio: 'screen_share_audio' } } };
   const clone = { kind: 'video', stopped: false, stop() { this.stopped = true; } };
   const original = { kind: 'video', clone: () => clone, stop() { assert.fail('LAN capture must survive remote disconnect'); } };
   const publisher = new RelayPublisher(() => {}, async () => sdk);
   await publisher.connect({ url: 'wss://example.com/livekit', token: 'jwt' });
-  await publisher.publish({ getTracks: () => [original] }, { bitrate: 5_000_000, fps: 30 });
+  await publisher.publish({ getTracks: () => [original] }, { bitrate: 8_000_000, fps: 60, hint: 'motion' });
   assert.equal(published[0].track, clone);
   assert.equal(published[0].options.source, 'screen_share');
+  // LiveKit reads screenShareEncoding (not videoEncoding) for screen shares; without it the upload is
+  // silently capped at its 2.5 Mbps / 15 fps default whatever quality the host chose.
+  assert.deepEqual(published[0].options.screenShareEncoding, { maxBitrate: 8_000_000, maxFramerate: 60, priority: 'high' });
+  assert.equal(published[0].options.degradationPreference, 'maintain-framerate');
+  assert.equal(published[0].options.simulcast, false);
+  // The upload stays warm with no viewers, so the first one does not meet a cold encoder.
+  assert.equal(roomOptions.dynacast, false);
   await publisher.disconnect();
   assert.equal(disconnected, true);
   assert.equal(clone.stopped, true);

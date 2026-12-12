@@ -1,4 +1,4 @@
-import { connectionPolicy } from './webrtc.js';
+import { connectionPolicy, preferOpusStereo } from './webrtc.js';
 import { FlapBoard, Sparkline, Ticker, Waveform, barcode, boot, clock, formatBitrate, scramble, screenFilter, timecode, typewriter } from './hud.js';
 
 /** One viewer owns one transport and one media element. Credentials stay in memory. */
@@ -260,7 +260,9 @@ export function createViewer(env = globalThis, options = {}) {
       for (const candidate of candidates) await current.addIceCandidate(candidate);
       candidates = [];
       const answer = await current.createAnswer();
-      await current.setLocalDescription(answer);
+      // The receiver must ask for stereo, or the host's Opus encoder downmixes to mono.
+      try { await current.setLocalDescription(preferOpusStereo(answer)); }
+      catch { await current.setLocalDescription(answer); }
       if (current === peer) send({ type: 'signal', payload: { description: current.localDescription } });
     }
     if (payload.candidate) {

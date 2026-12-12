@@ -19,6 +19,12 @@ contextBridge.exposeInMainWorld('chdss', {
     ipcRenderer.on('chdss:audio-failure', listener);
     return () => ipcRenderer.removeListener('chdss:audio-failure', listener);
   },
+  onAudioStatus: callback => {
+    const listener = (_event, packet) => callback(packet);
+    ipcRenderer.on('chdss:audio-status', listener);
+    return () => ipcRenderer.removeListener('chdss:audio-status', listener);
+  },
+  log: message => ipcRenderer.invoke('chdss:log', String(message).slice(0, 500)).catch(() => {}),
   copy: text => ipcRenderer.invoke('chdss:copy', text),
   openPermissions: () => ipcRenderer.invoke('chdss:permissions'),
   setSharing: active => ipcRenderer.invoke('chdss:sharing', active),

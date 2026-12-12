@@ -1,14 +1,17 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, powerSaveBlocker, session, shell, systemPreferences } from 'electron';
 import { desktopCapturer } from 'electron';
 import { randomBytes } from 'node:crypto';
-import { networkInterfaces } from 'node:os';
+import { networkInterfaces, release } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { createShareServer } from './server.js';
 import { normalizePort } from './config.js';
 import { viewerAddresses } from './network-addresses.js';
 import { RelaySession } from './relay-client.js';
 import { NativeAudioCapture, audioHelperPath } from './native-audio.js';
+import { createLog } from './log.js';
 
+// A local diagnostics file only: nothing is uploaded. It answers "why did sharing stop?" after the fact.
+const log = createLog(() => app.getPath('logs'));
 let share;
 let mainWindow;
 let selectedSourceId;
@@ -29,7 +32,8 @@ nativeAudio.on('data', packet => {
   audioInFlight++;
   sendAudio('chdss:audio-data', packet);
 });
-nativeAudio.on('failure', packet => sendAudio('chdss:audio-failure', packet));
+nativeAudio.on('failure', packet => { log(`audio failed: ${packet.message}${packet.code ? ` [${packet.code}]` : ''}`); sendAudio('chdss:audio-failure', packet); });
+nativeAudio.on('status', packet => { log(`audio ${packet.state}${packet.message ? `: ${packet.message}` : ''}`); sendAudio('chdss:audio-status', packet); });
 
 function trustedFrame(frame) {
   try { const url = new URL(frame?.url); return url.origin === share.localUrl && url.pathname === '/host.html'; }
@@ -93,6 +97,7 @@ async function createWindow() {
   const hostToken = randomBytes(32).toString('base64url');
   const port = normalizePort(process.env.CHDSS_PORT);
   share = await createShareServer({ port, token, hostToken });
+  log(`CHDSS ${app.getVersion()} started on ${process.platform} ${release()} (${process.arch})`);
   await configureCapture();
   handle('chdss:details', () => {
     const networkAddresses = viewerAddresses(networkInterfaces(), share.port, token);
@@ -111,11 +116,15 @@ async function createWindow() {
   handle('chdss:sharing', setSharing);
   handle('chdss:audio-start', async sourceId => {
     if (sourceId !== captureSourceId) throw new Error('Audio source does not match the captured video.');
-    const ready = await nativeAudio.start(sourceId);
-    audioCaptureId = ready.captureId;
-    audioInFlight = 0;
-    return ready;
+    try {
+      const ready = await nativeAudio.start(sourceId);
+      audioCaptureId = ready.captureId;
+      audioInFlight = 0;
+      log(`audio ready: ${ready.scope}`);
+      return ready;
+    } catch (error) { log(`audio could not start: ${error.message}`); throw error; }
   });
+  handle('chdss:log', message => log(`studio: ${String(message)}`));
   handle('chdss:audio-stop', async () => { captureSourceId = undefined; audioCaptureId = undefined; audioInFlight = 0; await nativeAudio.stop(); });
   ipcMain.on('chdss:audio-ack', (event, captureId) => {
     if (event.sender === mainWindow?.webContents && event.senderFrame === mainWindow.webContents.mainFrame && trustedFrame(event.senderFrame) && captureId === audioCaptureId) audioInFlight = Math.max(0, audioInFlight - 1);
@@ -150,7 +159,7 @@ async function createWindow() {
   mainWindow.webContents.on('will-navigate', event => event.preventDefault());
   mainWindow.webContents.on('will-frame-navigate', event => event.preventDefault());
   mainWindow.webContents.on('will-redirect', event => event.preventDefault());
-  mainWindow.webContents.on('render-process-gone', () => { setSharing(false); void nativeAudio.stop(); remoteSession.end().catch(() => {}); });
+  mainWindow.webContents.on('render-process-gone', (_event, details) => { log(`studio window process gone: ${details?.reason ?? 'unknown'}`); setSharing(false); void nativeAudio.stop(); remoteSession.end().catch(() => {}); });
   mainWindow.webContents.on('did-start-navigation', () => { captureSourceId = undefined; void nativeAudio.stop(); });
   mainWindow.on('close', event => { if (!quitting) { event.preventDefault(); void requestQuit(); } });
   mainWindow.once('ready-to-show', () => mainWindow.show());
@@ -164,7 +173,7 @@ async function createWindow() {
       { type: 'separator' }, { role: 'quit' }
     ] },
     { role: 'editMenu' }, { role: 'windowMenu' },
-    { label: 'Help', submenu: [{ label: 'About CHDSS', click: () => dialog.showMessageBox(mainWindow, { message: `CHDSS ${app.getVersion()}`, detail: 'Christian’s Handy Dandy Screen Share\nLAN by default. Your server when you need it.\nWindow audio is scoped to its application. Screen audio excludes the Discord desktop app. Browser-hosted Discord is not separately identifiable.' }) }] }
+    { label: 'Help', submenu: [{ label: 'Show Diagnostics Log', click: () => { void shell.openPath(app.getPath('logs')); } }, { label: 'About CHDSS', click: () => dialog.showMessageBox(mainWindow, { message: `CHDSS ${app.getVersion()}`, detail: 'Christian’s Handy Dandy Screen Share\nLAN by default. Your server when you need it.\nWindow audio is scoped to its application. Screen audio excludes the Discord desktop app. Browser-hosted Discord is not separately identifiable.' }) }] }
   ]));
   await mainWindow.loadURL(`${share.localUrl}/host.html`);
 }

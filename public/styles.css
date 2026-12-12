@@ -263,6 +263,8 @@ input[type="range"]::-moz-range-thumb { width: 10px; height: 10px; border: 0; bo
 .audio-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .audio-foot #audioStatus { color: var(--hud-dim); }
 .audio-strip.muted .waveform i { background: var(--hud-faint); }
+.audio-strip.recovering .waveform i { background: var(--hud-faint); }
+.audio-strip.recovering #audioStatus { color: var(--signal); }
 
 /* Inspector */
 .setup-panel { display: flex; flex-direction: column; gap: 12px; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 2px 4px 2px 2px; margin-right: -4px; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }

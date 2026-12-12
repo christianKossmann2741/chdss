@@ -1,4 +1,4 @@
-import { connectionPolicy, preferOpusStereo, tuneSender } from './webrtc.js';
+import { connectionPolicy, preferOpusStereo, tuneSender, withStartBitrate } from './webrtc.js';
 import { captureOptions, presets, relayOrigin, validateCapture } from './broadcast.js';
 import { RelayPublisher } from './remote.js';
 import { FilteredAudio } from './filtered-audio.js';
@@ -35,7 +35,7 @@ const remote = new RelayPublisher((state, count) => {
   $('remoteStatus').textContent = state === 'connected' ? `Server connected · ${count} remote viewer${count === 1 ? '' : 's'}` : state === 'reconnecting' ? 'Reconnecting to server…' : 'Server disconnected';
   updateViewerCount();
 });
-const settings = () => ({ height: Number($('quality').value), fps: Number($('frameRate').value), bitrate: Number($('bitrate').value) });
+const settings = () => ({ height: Number($('quality').value), fps: Number($('frameRate').value), bitrate: Number($('bitrate').value), hint: presets[$('preset').value]?.hint ?? 'motion' });
 
 function lockCapture(locked) {
   for (const id of ['source', 'refreshSources', 'preset', 'quality', 'frameRate', 'bitrate', 'includeAudio']) $(id).disabled = locked;
@@ -102,6 +102,7 @@ async function createPeer(viewerId) {
   updateViewerCount();
   peer.onicecandidate = event => event.candidate && send({ type: 'signal', viewerId, payload: { candidate: event.candidate } });
   peer.onconnectionstatechange = () => {
+    if (peer.connectionState === 'failed') note('a LAN viewer connection failed');
     if (['failed', 'closed'].includes(peer.connectionState)) removePeer(viewerId);
   };
   for (const track of stream.getTracks()) {
@@ -124,7 +125,8 @@ async function handleSignal(message) {
   const peer = peers.get(message.viewerId);
   if (!peer) return;
   if (message.payload.description) {
-    await peer.setRemoteDescription(message.payload.description);
+    // Start at the chosen bitrate instead of a ~300 kbps ramp, and make Opus really send stereo.
+    await peer.setRemoteDescription(withStartBitrate(preferOpusStereo(message.payload.description), Number($('bitrate').value)));
     for (const candidate of peer.pendingCandidates) await peer.addIceCandidate(candidate);
     peer.pendingCandidates = [];
   }
@@ -241,10 +243,14 @@ async function pulse() {
   ]);
 }
 
-async function stopShare() {
+const note = message => { try { void window.chdss.log?.(message); } catch { /* Diagnostics are optional. */ } };
+
+/** `reason` is recorded in the diagnostics log; event objects from DOM handlers count as a manual stop. */
+async function stopShare(reason) {
   if (stopping) return;
   stopping = true;
   try {
+  if (stream) note(`share stopped: ${typeof reason === 'string' ? reason : 'by the host'}`);
   shareGeneration++;
   const audio = filteredAudio;
   filteredAudio = null;
@@ -273,7 +279,7 @@ async function stopShare() {
   $('lockTag').textContent = 'Lock 0.00';
   $('streamStats').textContent = 'Ready to broadcast';
   $('muteAudio').disabled = true;
-  $('audioPanel').classList.remove('muted');
+  $('audioPanel').classList.remove('muted', 'recovering');
   $('audioBuffer').textContent = '48k · stereo';
   setTitle('Standby');
   lockCapture(true);
@@ -296,12 +302,19 @@ async function startShare() {
   try {
     await window.chdss.selectSource($('source').value);
     captured = await navigator.mediaDevices.getDisplayMedia(captureOptions(settings(), false));
-    captured.getVideoTracks()[0].onended = stopShare;
+    captured.getVideoTracks()[0].onended = () => stopShare('capture ended during start');
     if ($('includeAudio').checked) {
       setRoute({ source: 'done', capture: 'done', audio: 'active' }, 'Opening filtered audio…');
       const audio = new FilteredAudio(window.chdss, {
-        onFailure: message => { void stopShare(); setError(`Sharing stopped: ${message}`); },
-        onBuffer: ({ ms }) => { $('audioBuffer').textContent = `Buffer ≈ ${ms} ms`; }
+        onFailure: message => { void stopShare(`audio failed: ${message}`); setError(`Sharing stopped: ${message}`); },
+        onBuffer: ({ ms }) => { $('audioBuffer').textContent = `Buffer ≈ ${ms} ms`; },
+        // The helper heals capture hiccups by itself: say so instead of ending the broadcast.
+        onStatus: ({ state }) => {
+          if (!stream || state === 'admitted') return;
+          const muted = stream.getAudioTracks()[0]?.enabled === false;
+          $('audioStatus').textContent = state === 'recovering' ? `${audioLabel} · reconnecting…` : `${audioLabel} · ${muted ? 'muted' : 'live'}`;
+          $('audioPanel').classList.toggle('recovering', state === 'recovering');
+        }
       });
       filteredAudio = audio;
       const result = await audio.start($('source').value);
@@ -313,8 +326,9 @@ async function startShare() {
     stream = captured;
     if (audioTrack) audioTrack.contentHint = 'music';
     videoTrack.contentHint = presets[$('preset').value]?.hint ?? 'motion';
-    videoTrack.onended = stopShare;
-    if (audioTrack) audioTrack.onended = () => { void stopShare(); setError('Sharing stopped because filtered audio ended. Restart sharing.'); };
+    // Without this notice an ended capture looked like the app had simply stopped on its own.
+    videoTrack.onended = () => { void stopShare('the screen or window capture ended'); setError('Sharing stopped: the screen or window capture ended. The window was closed, or the system stopped the capture. Start the broadcast again.'); };
+    if (audioTrack) audioTrack.onended = () => { void stopShare('the filtered audio track ended'); setError('Sharing stopped because filtered audio ended. Restart sharing.'); };
     $('preview').srcObject = stream;
     $('previewFrame').classList.add('has-video');
     $('previewEmpty').classList.add('hidden');
@@ -332,6 +346,8 @@ async function startShare() {
     if (audioTrack) { try { startMeter(audioTrack); } catch { /* Meter failure must not stop capture. */ } }
     await window.chdss.setSharing(true);
     if (!stream) return;
+    const actual = videoTrack.getSettings();
+    note(`share started: ${$('source').value.split(':')[0]} ${actual.width ?? '?'}x${actual.height ?? '?'} @ ${$('frameRate').value} fps, cap ${$('bitrate').value} bps, audio ${audioTrack ? audioLabel : 'off'}`);
     startedAt = performance.now();
     void heartbeat();
     for (const id of [...waitingViewers]) {
@@ -344,7 +360,8 @@ async function startShare() {
     captured?.getTracks().forEach(track => track.stop());
     starting = false;
     if (generation !== shareGeneration) return;
-    await stopShare();
+    note(`share could not start: ${error.message}`);
+    await stopShare('start failed');
     if (error.name !== 'NotAllowedError') setError(error.message);
     else setError('Screen sharing was cancelled or denied. Allow screen and system-audio access, then try again.');
     setRoute({}, 'Fault · see alert');
@@ -499,7 +516,7 @@ async function initialize() {
   $('copyInvite').onclick = async () => { await window.chdss.copy(`Watch my CHDSS stream: ${$('remoteViewerUrl').value}\nPassword: ${$('streamPassword').value}`); flash($('copyInvite'), 'Invitation copied', 'Copy invite & password'); };
   window.chdss.onCommand(command => {
     if (command === 'refresh-sources') void refreshSources();
-    if (command === 'toggle-sharing') void (stream ? stopShare() : startShare());
+    if (command === 'toggle-sharing') void (stream ? stopShare('by the host (shortcut)') : startShare());
   });
   addEventListener('resize', () => uplinkChart.draw());
   setInterval(() => { void heartbeat(); }, 1000);

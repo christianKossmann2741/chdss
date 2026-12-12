@@ -70,7 +70,7 @@ The installer uses `%LOCALAPPDATA%\CHDSS`, creates `%LOCALAPPDATA%\CHDSS-command
 ## Use
 
 1. Open the portable app on the computer whose screen will be shared.
-2. Start with the **Balanced** preset on the spec card (1080p / 30 FPS / 5 Mbps). Use **Economy (720p / 30 FPS / 2.5 Mbps)** for less stable connections, **Motion** for 60 FPS, or **Detail** for text. Bitrate is a cap, not a measured speed.
+2. Start with the **Balanced** preset on the spec card (1080p / 30 FPS / 5 Mbps). Use **Economy (720p / 30 FPS / 2.5 Mbps)** for less stable connections, **Motion** for 60 FPS, or **Detail** for text. Bitrate is a cap, not a measured speed. A new viewer starts at that bitrate and full resolution instead of a blurry picture that sharpens over the first seconds; if their connection cannot carry it, the stream adapts down within about a second.
 3. Select the screen or window in CHDSS.
 4. Click **Start broadcast**. The progress rail lights up as capture and audio come online.
 5. Play a sound in the shared application and confirm the audio waveform moves. If native filtering cannot start, CHDSS refuses to silently downgrade or capture the full system mix. Uncheck **Include filtered audio** only when you intentionally want video only. A live track alone is not proof that audible samples are reaching viewers.
@@ -92,7 +92,7 @@ bash server/chdss-server.sh publisher-key
 
 DNS must point to the VPS first. Docker Engine + Compose are prerequisites; Node/npm run inside containers. The launcher does not install host packages, modify firewalls, or replace existing web servers. See the [complete server setup, required ports, security model, and reverse-proxy integration](server/README.md).
 
-In CHDSS, choose **Share access → Internet**, enter your HTTPS server origin and private publisher key, then create a session. Share the **viewer link and generated session password**, never the publishing key. LAN remains available independently. **Stop sharing** pauses media; **End Internet session** revokes access. Sessions expire after 12 hours and support up to 12 remote viewers. Restarting/replacing a session generates a new password. If the server cannot confirm revocation, the app warns you rather than claiming success.
+In CHDSS, choose **Share access → Internet**, enter your HTTPS server origin and private publisher key, then create a session. Internet viewers receive the resolution, frame rate and bitrate you chose. While a session is open and you are on air, CHDSS uploads to your server continuously, also when nobody is watching yet, so the first viewer sees full quality at once; end the Internet session when you do not need it. Share the **viewer link and generated session password**, never the publishing key. LAN remains available independently. **Stop sharing** pauses media; **End Internet session** revokes access. Sessions expire after 12 hours and support up to 12 remote viewers. Restarting/replacing a session generates a new password. If the server cannot confirm revocation, the app warns you rather than claiming success.
 
 ### Keyboard controls
 
@@ -101,7 +101,7 @@ In CHDSS, choose **Share access → Internet**, enter your HTTPS server origin a
 
 ## Audio reliability
 
-CHDSS captures stereo 48 kHz audio through native application filters, feeds it into a bounded AudioWorklet queue, and publishes the resulting media track alongside video. It does not capture a microphone or apply microphone-oriented echo cancellation/noise suppression/automatic gain. Opus stereo uses forward-error correction and high network priority. The UI shows the chosen audio scope and a live level meter. Native audio and Electron video are separately captured, so the shared WebRTC connection does not by itself guarantee perfect A/V alignment.
+CHDSS captures stereo 48 kHz audio through native application filters, feeds it into a bounded AudioWorklet queue, and publishes the resulting media track alongside video. That queue keeps a cushion of 50 to 150 ms that follows how evenly the operating system delivers audio (macOS hands it over in bursts), so playback does not run dry between deliveries. It does not capture a microphone or apply microphone-oriented echo cancellation/noise suppression/automatic gain. Opus stereo uses forward-error correction and high network priority. The UI shows the chosen audio scope and a live level meter. Native audio and Electron video are separately captured, so the shared WebRTC connection does not by itself guarantee perfect A/V alignment.
 
 No application can guarantee perfect audio over arbitrary Wi-Fi, drivers, browser versions, or hardware. CHDSS instead fails visibly when no audio track exists and exposes enough diagnostics to catch the common failure before sharing the link. For lowest delay and cleanest audio, use Ethernet or 5/6 GHz Wi-Fi and avoid saturating the LAN.
 
@@ -110,11 +110,16 @@ No application can guarantee perfect audio over arbitrary Wi-Fi, drivers, browse
 - **Window:** macOS captures the owning application; Windows captures its process tree. Operating systems do not expose a general audio stream for each individual window. Other windows or tabs sharing that application's audio process can also be audible. This is application isolation, not a claim of per-tab isolation.
 - **Screen:** native Discord desktop variants and their helper processes are excluded. Windows mixes separately allowed application process-loopback streams, rather than trying to subtract Discord from a pre-mixed endpoint stream. macOS uses application-filtered ScreenCaptureKit capture.
 - **Discord in a browser:** the OS sees browser audio, not an identifiable Discord audio process. Use the Discord desktop app during sharing. Browser-hosted voice calls inside a captured browser cannot be selectively removed.
-- **Capture failure:** sharing stops or refuses to start. There is no automatic fallback to full-system loopback. Explicit video-only mode remains available.
-- The helper must track application/process changes during sharing. A window/application disappearing or a filter update failing is a capture failure, not permission to broaden audio capture.
+- **Capture interruption:** if the operating system's capture service hiccups, CHDSS restores filtered audio by itself with the same filter. Viewers hear a moment of silence, the audio panel shows *reconnecting…*, and the broadcast carries on. Applications that start or quit while you share no longer interrupt audio.
+- **Capture failure:** if filtered audio cannot be restored, or cannot start, sharing stops with the reason on screen. There is no automatic fallback to full-system loopback. Explicit video-only mode remains available.
+- The helper tracks application/process changes during sharing. The shared window or application disappearing ends the share; it is never permission to broaden audio capture.
 - Selecting Discord itself as a window intentionally selects that application's audio. Avoid it if your purpose is excluding the call.
 
 Native implementation and acceptance tests: [macOS](native/macos/README.md), [Windows](native/windows/README.md). Packaged startup, policy tests, and synthetic PCM transport tests are distinct from physical audio-isolation verification.
+
+### When sharing stops unexpectedly
+
+The studio says why (the window closed, the system ended the capture, filtered audio failed), and **Help → Show Diagnostics Log** opens a local `chdss.log` with timestamped share starts and stops, audio recoveries and failures. The log stays on your computer, is capped at about 2 MB, and never contains invitation links, passwords, keys or window titles. Attach it when reporting a problem.
 
 ## Network and security model
 
@@ -168,7 +173,7 @@ npm run preview
 Interface fonts (IBM Plex Mono, Inter Tight, Instrument Serif; SIL Open Font License) are copied from npm into `public/vendor/fonts` by `npm run build:web`, with their licenses.
 
 
-The test suite covers pairing-role isolation, malformed inputs, relay password revocation, least-privilege tokens, rate limits, native-helper lifecycle, bounded PCM buffering, network-adapter inventory, UI controls, and packaging. `node scripts/smoke-filtered.js` verifies synthetic PCM through the real AudioWorklet and decoded LAN audio, including mute, stop/re-share, denial, and fatal-filter cleanup. `npx playwright install chromium && npm run smoke` adds a real Docker LiveKit SFU. Synthetic transport verification does **not** establish native OS audio isolation or public-VPS firewall reachability. `node scripts/verify-mac.js` launches the built Mac bundle and tests native screen capture when permissions permit. CI compiles the native helpers and runs native policy/PCM tests before release packaging.
+The test suite covers pairing-role isolation, malformed inputs, relay password revocation, least-privilege tokens, rate limits, native-helper lifecycle and relaunch, bounded PCM buffering, network-adapter inventory, UI controls, and packaging. `node scripts/smoke-filtered.js` verifies synthetic PCM through the real AudioWorklet and decoded LAN audio, including start-bitrate and stereo negotiation, self-healing audio status, mute, stop/re-share, denial, and fatal-filter cleanup. `npx playwright install chromium && npm run smoke` adds a real Docker LiveKit SFU. Synthetic transport verification does **not** establish native OS audio isolation or public-VPS firewall reachability. `node scripts/verify-mac.js` launches the built Mac bundle and tests native screen capture when permissions permit. CI compiles the native helpers and runs native policy/PCM tests before release packaging.
 
 ## License
 

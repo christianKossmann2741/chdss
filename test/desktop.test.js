@@ -14,3 +14,16 @@ test('desktop exposes native menus, sandbox and guarded IPC', async () => {
   assert.match(main, /dialog\.showMessageBox/);
   assert.match(main, /titleBarStyle:.*hiddenInset/);
 });
+
+test('audio recovery and diagnostics are wired from the helper to the studio', async () => {
+  const [main, preload, host] = await Promise.all([read('src/main.js'), read('src/preload.cjs'), read('public/host.js')]);
+  assert.match(main, /nativeAudio\.on\('status'[^\n]*chdss:audio-status/);
+  assert.match(preload, /onAudioStatus:[\s\S]*chdss:audio-status/);
+  assert.match(host, /onStatus:/);
+  assert.match(host, /reconnecting…/);
+  // Every way a share can end leaves a reason in the local log and, when unexpected, on screen.
+  assert.match(main, /handle\('chdss:log'/);
+  assert.match(preload, /log: message => ipcRenderer\.invoke\('chdss:log'/);
+  assert.match(host, /videoTrack\.onended = \(\) => \{ void stopShare\('the screen or window capture ended'\); setError\(/);
+  assert.match(main, /Show Diagnostics Log/);
+});

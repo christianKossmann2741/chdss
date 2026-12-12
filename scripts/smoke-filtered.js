@@ -13,14 +13,15 @@ try {
   const host = await context.newPage();
   host.on('pageerror', error => failures.push(error.message));
   await host.addInitScript(({ url }) => {
-    let audioCallback, failureCallback, timer, number = 0, captureId;
-    window.nativeFixture = { deny: false, fail: () => failureCallback?.({ captureId, message: 'Native filtering revoked' }) };
+    let audioCallback, failureCallback, statusCallback, timer, number = 0, captureId;
+    window.nativeFixture = { deny: false, fail: () => failureCallback?.({ captureId, message: 'Native filtering revoked' }), status: state => statusCallback?.({ captureId, state, message: '' }) };
     window.chdss = {
       details: async () => ({ hostToken: 'filtered-smoke-host', viewerUrls: [url + '/#filtered-smoke-viewer'], platform: 'darwin', screenPermission: 'granted' }),
       sources: async () => [{ id: 'screen:0:0', name: 'Test display' }, { id: 'window:123:0', name: 'Test application' }],
       selectSource: async () => {}, setSharing: async () => {}, copy: async () => {}, openPermissions: async () => {}, onCommand: () => {},
       onAudio: callback => { audioCallback = callback; return () => { audioCallback = null; }; },
       onAudioFailure: callback => { failureCallback = callback; return () => { failureCallback = null; }; },
+      onAudioStatus: callback => { statusCallback = callback; return () => { statusCallback = null; }; },
       startAudio: async source => {
         if (window.nativeFixture.deny) throw new Error('Native filtering denied; no unfiltered fallback');
         captureId = `fixture-${++number}`;
@@ -49,6 +50,13 @@ try {
       return stream;
     };
   }, { url: server.localUrl });
+  // Record peer connections so the negotiated descriptions can be inspected.
+  await context.addInitScript(() => {
+    const Native = window.RTCPeerConnection;
+    window.peerConnections = [];
+    window.RTCPeerConnection = function (...args) { const peer = new Native(...args); window.peerConnections.push(peer); return peer; };
+    window.RTCPeerConnection.prototype = Native.prototype;
+  });
   await host.goto(server.localUrl + '/host.html');
   await host.waitForFunction(() => !document.getElementById('shareButton').disabled);
   await host.screenshot({ path: shots + '/studio-filtered.png', fullPage: true });
@@ -72,6 +80,20 @@ try {
   const displayPeak = await level();
   assert.ok(displayPeak > 0.02, `PCM must reach decoded viewer audio, peak=${displayPeak}`);
   assert.match(await host.locator('#audioStatus').textContent(), /Discord excluded/);
+  // A viewer must open at the chosen quality instead of ramping up from ~300 kbps, and Opus must be
+  // negotiated as stereo by the receiver (otherwise the host's encoder downmixes to mono).
+  const bitrate = await host.evaluate(() => Number(document.getElementById('bitrate').value));
+  const hostRemote = await host.evaluate(() => window.peerConnections.at(-1).remoteDescription.sdp);
+  assert.ok(hostRemote.includes(`x-google-start-bitrate=${Math.round(bitrate / 1000) + 256}`), 'the sender starts at the chosen bitrate');
+  assert.match(hostRemote, /a=fmtp:\d+ [^\r\n]*stereo=1/);
+  const viewerOpus = (await viewer.evaluate(() => window.peerConnections.at(-1).localDescription.sdp)).split('\r\n').find(line => /^a=fmtp:\d+ .*useinbandfec/.test(line)) ?? '';
+  assert.ok(/[ ;]stereo=1/.test(viewerOpus) && viewerOpus.includes('maxaveragebitrate=192000'), `the viewer asks for stereo Opus: ${viewerOpus}`);
+  // A capture hiccup that the helper heals is shown, and the broadcast carries on.
+  await host.evaluate(() => window.nativeFixture.status('recovering'));
+  assert.match(await host.locator('#audioStatus').textContent(), /reconnecting/);
+  assert.ok(await viewer.evaluate(() => document.getElementById('stream').srcObject?.getVideoTracks().length === 1), 'recovery must not interrupt the broadcast');
+  await host.evaluate(() => window.nativeFixture.status('live'));
+  assert.match(await host.locator('#audioStatus').textContent(), /Discord excluded · live/);
   await host.click('#muteAudio');
   assert.match(await host.locator('#audioStatus').textContent(), /muted/);
   await host.click('#muteAudio');
@@ -98,5 +120,5 @@ try {
   assert.equal(await viewer.evaluate(() => document.getElementById('stream').srcObject.getAudioTracks().length), 0);
   await host.click('#stopButton');
   assert.deepEqual(failures, []);
-  console.log(JSON.stringify({ ok: true, verification: 'synthetic PCM -> actual AudioWorklet -> LAN WebRTC decoded samples', displayPeak, windowPeak, gates: ['scope labels', 'mute', 'stop/re-share', 'fatal helper stops share', 'startup denial no fallback', 'explicit video-only'], nativeOSCaptureVerified: false, screenshots: shots }, null, 2));
+  console.log(JSON.stringify({ ok: true, verification: 'synthetic PCM -> actual AudioWorklet -> LAN WebRTC decoded samples', displayPeak, windowPeak, gates: ['scope labels', 'start bitrate and stereo negotiation', 'self-healing audio status', 'mute', 'stop/re-share', 'fatal helper stops share', 'startup denial no fallback', 'explicit video-only'], nativeOSCaptureVerified: false, screenshots: shots }, null, 2));
 } finally { await browser.close(); await server.close(); }
