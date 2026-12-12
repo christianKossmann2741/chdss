@@ -1,9 +1,16 @@
 import Foundation
 
 enum HelperError: Error, LocalizedError {
+    /// Something went wrong that a retry may cure (a busy capture service, a display waking up).
     case message(String)
+    /// The capture can never resume and the share must end. `code` tells the app why.
+    case fatal(String, code: String)
     var errorDescription: String? {
-        switch self { case .message(let text): return text }
+        switch self { case .message(let text), .fatal(let text, _): return text }
+    }
+    var code: String? {
+        if case .fatal(_, let code) = self { return code }
+        return nil
     }
 }
 
@@ -72,7 +79,7 @@ struct CapturePlan: Equatable {
             }
             guard app.pid != policy.selfPID, !policy.ancestorPIDs.contains(app.pid),
                   ![app.name, app.bundleID, app.path].contains(where: { $0.lowercased().contains("chdss") }) else {
-                throw HelperError.message("CHDSS cannot capture its own audio")
+                throw HelperError.fatal("CHDSS cannot capture its own audio", code: "invalid-source")
             }
             return CapturePlan(displayID: firstDisplay, allowedPIDs: [app.pid], owner: window)
         case .display(let id):
@@ -84,6 +91,33 @@ struct CapturePlan: Equatable {
             guard !allowed.isEmpty else { throw HelperError.message("No eligible applications; refusing unfiltered capture") }
             return CapturePlan(displayID: display, allowedPIDs: allowed, owner: nil)
         }
+    }
+}
+
+/// What a running inclusion filter needs so that it matches the latest snapshot.
+enum Admission: Equatable {
+    /// Nothing to do. Applications that have quit stay listed harmlessly: a dead process is silent.
+    case keep
+    /// New applications appeared. Start a replacement stream beside the live one and hand over
+    /// without a gap; the live stream stays safe meanwhile because it cannot contain them.
+    case admit
+    /// The live filter admits a process that must not be heard any more (its PID now belongs to a
+    /// different or excluded application). Silence at once and rebuild.
+    case replace
+}
+
+extension CapturePlan {
+    /// `admitted` are the identities the live filter was built from; `running` is the latest snapshot.
+    static func admission(active: CapturePlan, admitted: [AppIdentity], next: CapturePlan,
+                          running: [AppIdentity]) -> Admission {
+        if active.owner != next.owner { return .replace }
+        for app in admitted {
+            guard let now = running.first(where: { $0.pid == app.pid }) else { continue }
+            if now != app || !next.allowedPIDs.contains(app.pid) { return .replace }
+        }
+        let live = Set(admitted.map(\.pid))
+        if !next.allowedPIDs.isSubset(of: live) || active.displayID != next.displayID { return .admit }
+        return .keep
     }
 }
 

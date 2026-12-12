@@ -24,7 +24,7 @@ final class PCMWriter {
                     repeat { n = Darwin.write(fd, bytes.baseAddress!.advanced(by: offset), count) } while n < 0 && errno == EINTR
                     if n == count { return true }
                     if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) { return false }
-                    throw HelperError.message("PCM output pipe closed or write failed (errno \(errno))")
+                    throw HelperError.fatal("PCM output pipe closed or write failed (errno \(errno))", code: "pipe")
                 }
                 guard accepted == true else { return }
                 offset += count

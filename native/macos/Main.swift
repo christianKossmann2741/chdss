@@ -49,7 +49,7 @@ struct AudioHelper {
                 case .capture(let source):
                     let capture = CaptureController(source: source)
                     controller = capture
-                    do { try await capture.run() }
+                    do { try capture.run() }
                     catch { await capture.finish(error: error) }
                 }
             } catch {
@@ -63,7 +63,7 @@ struct AudioHelper {
 
 func shareableContent() async throws -> SCShareableContent {
     guard CGPreflightScreenCaptureAccess() else {
-        throw HelperError.message("Screen Recording permission is required. Grant the launching app access in System Settings > Privacy & Security > Screen & System Audio Recording, then restart it.")
+        throw HelperError.fatal("Screen Recording permission is required. Grant the launching app access in System Settings > Privacy & Security > Screen & System Audio Recording, then restart it.", code: "permission")
     }
     return try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
 }

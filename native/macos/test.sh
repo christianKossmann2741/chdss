@@ -9,6 +9,8 @@ xcrun swiftc -parse-as-library "$root/native/macos/Policy.swift" "$root/native/m
 "$output/pcm"
 xcrun swiftc -parse-as-library "$root/native/macos/Policy.swift" "$root/native/macos/PCMWriter.swift" "$root/test/native-macos-writer.swift" -o "$output/writer"
 "$output/writer"
+xcrun swiftc -parse-as-library "$root/native/macos/Policy.swift" "$root/native/macos/Splice.swift" "$root/test/native-macos-splice.swift" -o "$output/splice"
+"$output/splice"
 # CLI permission tests are opt-in: CI must not request/grant OS capture access.
 if [[ "${CHDSS_NATIVE_CLI_TESTS:-0}" == 1 ]]; then
   python3 "$root/test/native-macos-cli.py"

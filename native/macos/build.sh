@@ -9,7 +9,8 @@ output="$root/native/bin/darwin-$arch"
 mkdir -p "$output"
 xcrun swiftc -parse-as-library -swift-version 5 -O -target "$swift_arch-apple-macos14.2" \
   "$root/native/macos/Policy.swift" "$root/native/macos/PCM.swift" \
-  "$root/native/macos/PCMWriter.swift" "$root/native/macos/Capture.swift" "$root/native/macos/Main.swift" \
+  "$root/native/macos/PCMWriter.swift" "$root/native/macos/Splice.swift" \
+  "$root/native/macos/Capture.swift" "$root/native/macos/Main.swift" \
   -framework AppKit -framework ScreenCaptureKit -framework CoreMedia -framework CoreGraphics \
   -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$root/native/macos/Info.plist" \
   -o "$output/chdss-audio"
