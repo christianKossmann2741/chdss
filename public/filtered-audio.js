@@ -1,11 +1,12 @@
 export class FilteredAudio {
-  constructor(bridge, { contextFactory = () => new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' }), nodeFactory = context => new AudioWorkletNode(context, 'chdss-filtered-audio', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] }), onFailure = () => {}, onBuffer = () => {}, onStatus = () => {} } = {}) {
+  constructor(bridge, { contextFactory = () => new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' }), nodeFactory = context => new AudioWorkletNode(context, 'chdss-filtered-audio', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] }), onFailure = () => {}, onBuffer = () => {}, onStatus = () => {}, onTrace = () => {} } = {}) {
     this.bridge = bridge;
     this.contextFactory = contextFactory;
     this.nodeFactory = nodeFactory;
     this.onFailure = onFailure;
     this.onBuffer = onBuffer;
     this.onStatus = onStatus;
+    this.onTrace = onTrace; // Diagnostics build: steps of the audio path, as text.
     this.closed = false;
     this.earlyFailures = new Map();
   }
@@ -14,7 +15,11 @@ export class FilteredAudio {
     if (this.closed || this.context) throw new Error('Audio capture has already started or stopped.');
     try {
       this.context = this.contextFactory();
+      // A context that is suspended or interrupted renders nothing: viewers then hear silence although
+      // capture is healthy.
+      this.context.onstatechange = () => { if (!this.closed) this.onTrace(`audio context is now ${this.context.state}`); };
       await this.context.resume();
+      this.onTrace(`audio context ${this.context.state}: ${this.context.sampleRate} Hz, base latency ${Math.round((this.context.baseLatency ?? 0) * 1000)} ms, output latency ${Math.round((this.context.outputLatency ?? 0) * 1000)} ms`);
       if (this.context.sampleRate !== 48000) throw new Error('Filtered audio requires a 48 kHz audio context.');
       await this.context.audioWorklet.addModule('./audio-worklet.js');
       if (this.closed) throw new Error('Audio capture cancelled.');
@@ -22,7 +27,7 @@ export class FilteredAudio {
       this.destination = this.context.createMediaStreamDestination();
       this.node.connect(this.destination); // Never connect to local speakers.
       this.node.port.onmessage = event => {
-        if (!this.closed && event.data?.type === 'buffer' && Number.isFinite(event.data.queuedFrames)) this.onBuffer({ ms: Math.round(event.data.queuedFrames / 48), trimmedMs: Math.round(event.data.trimmedFrames / 48) });
+        if (!this.closed && event.data?.type === 'buffer' && Number.isFinite(event.data.queuedFrames)) this.onBuffer({ ms: Math.round(event.data.queuedFrames / 48), trimmedMs: Math.round(event.data.trimmedFrames / 48), targetMs: Math.round((event.data.targetFrames ?? 0) / 48), underruns: event.data.underruns ?? 0, receivedFrames: event.data.receivedFrames ?? 0, peak: event.data.peak ?? 0 });
       };
       this.node.onprocessorerror = () => {
         if (this.closed) return;
@@ -57,6 +62,9 @@ export class FilteredAudio {
       return { track: this.destination.stream.getAudioTracks()[0], scope: ready.scope };
     } catch (error) { await this.stop(); throw error; }
   }
+
+  /** Diagnostics build: whether the audio clock is running. */
+  get clock() { return { state: this.context?.state ?? 'closed', time: this.context?.currentTime ?? 0 }; }
 
   async stop() {
     if (this.closed) return;

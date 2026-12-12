@@ -206,3 +206,48 @@ test('stopping during recovery cancels the relaunch; helper status lines are for
   assert.equal(launch.count(), 1, 'no helper may start after stop');
   assert.deepEqual(events.failure, []);
 });
+
+test('every step of a helper launch is traced, and extra helper arguments are passed on', async () => {
+  const { NativeAudioCapture } = await load();
+  let seen;
+  const launch = (_command, args) => {
+    seen = args;
+    return spawn(process.execPath, ['--input-type=module', '-e', `
+      const say = message => console.error(JSON.stringify(message));
+      say({ type: 'log', message: 'Windows 10.0 build 19045, helper process 4242' });
+      console.error('ALSA lib: not JSON at all');
+      say({ type: 'ready', sampleRate: 48000, channels: 2, scope: 'display' });
+      say({ type: 'log', message: 'capturing [1234 chrome.exe]' });
+      setTimeout(() => process.exit(7), 80);
+      process.stdin.resume();
+    `, '--', ...args], { stdio: ['pipe', 'pipe', 'pipe'] });
+  };
+  const audio = new NativeAudioCapture({ spawn: launch, helperPath: 'fixture', restartDelay: 10, restartLimit: 1, helperArguments: ['--diagnostics'] });
+  const traces = [];
+  audio.on('trace', packet => traces.push(packet));
+  const events = collect(audio);
+  try {
+    const ready = await audio.start('screen:0:0');
+    assert.deepEqual(seen, ['--source', 'screen:0:0', '--diagnostics']);
+    await until(() => events.failure.length, 'the crashes to exhaust the relaunch limit');
+    const text = traces.map(packet => packet.message);
+    assert.ok(traces.every(packet => packet.captureId === ready.captureId));
+    assert.match(text[0], /^helper launched \(pid \d+\) for screen:0:0 with --diagnostics$/);
+    assert.ok(text.includes('helper: Windows 10.0 build 19045, helper process 4242'));
+    assert.ok(text.includes('helper stderr: ALSA lib: not JSON at all'));
+    assert.ok(text.some(line => /^helper ready after \d+ ms: display audio$/.test(line)));
+    assert.ok(text.includes('helper: capturing [1234 chrome.exe]'));
+    assert.ok(text.some(line => /^helper exited \(pid \d+, code 7\) after \d+\.\d s$/.test(line)));
+    assert.ok(text.some(line => /^relaunching the helper in 10 ms \(attempt 1 of 1 within 60 s\): Filtered system audio stopped unexpectedly \(7\)\.$/.test(line)));
+  } finally { await audio.stop(); }
+});
+
+test('without listeners or extra arguments the helper is launched exactly as before', async () => {
+  const { NativeAudioCapture } = await load();
+  let seen;
+  const audio = new NativeAudioCapture({ spawn: (command, args) => { seen = args; return fixture()(command, args); }, helperPath: 'fixture' });
+  try {
+    await audio.start('window:123:0');
+    assert.deepEqual(seen, ['--source', 'window:123:0']);
+  } finally { await audio.stop(); }
+});

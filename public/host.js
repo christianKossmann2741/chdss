@@ -3,6 +3,7 @@ import { captureOptions, presets, relayOrigin, validateCapture } from './broadca
 import { RelayPublisher } from './remote.js';
 import { FilteredAudio } from './filtered-audio.js';
 import { FlapBoard, Sparkline, Ticker, Waveform, barcode, boot, clock, formatBitrate, groupDigits, scramble, screenFilter, timecode, typewriter } from './hud.js';
+import { decibels, describeReport, shortId, summarizeSender } from './diagnose.js';
 
 let token;
 let details;
@@ -26,12 +27,22 @@ let relayHost = '';
 let uplinkRate = 0;
 let previousBytes = new Map();
 let previousSample = 0;
+// Diagnostics build only (see `diag`): what is remembered between two entries in the session log.
+let diagnosing = false;
+let beats = 0;
+let reportedAt = 0;
+let meterPeak = 0;
+let heard = { reports: 0, frames: 0, peak: 0, last: null };
+let previousUnderruns = 0;
+let previousClock = null;
+const senderHistory = new Map();
 const viewerFlaps = new FlapBoard($('viewerFlaps'), { length: 2 });
 const meter = new Waveform($('audioMeter'), { bars: 56 });
 const miniMeter = new Waveform($('miniWave'), { bars: 40 });
 const uplinkChart = new Sparkline($('uplinkChart'), { capacity: 60 });
 const ticker = new Ticker($('ticker'));
 const remote = new RelayPublisher((state, count) => {
+  diag(`relay: ${state}, ${count} remote viewer${count === 1 ? '' : 's'}`);
   $('remoteStatus').textContent = state === 'connected' ? `Server connected · ${count} remote viewer${count === 1 ? '' : 's'}` : state === 'reconnecting' ? 'Reconnecting to server…' : 'Server disconnected';
   updateViewerCount();
 });
@@ -72,6 +83,7 @@ async function refreshSources() {
 }
 
 function setError(message = '') {
+  if (message) diag(`notice shown: ${message}`);
   $('errorNotice').textContent = message;
   $('errorNotice').classList.toggle('hidden', !message);
 }
@@ -100,8 +112,11 @@ async function createPeer(viewerId) {
   peer.pendingCandidates = [];
   peers.set(viewerId, peer);
   updateViewerCount();
+  diag(`viewer ${shortId(viewerId)}: connecting`);
   peer.onicecandidate = event => event.candidate && send({ type: 'signal', viewerId, payload: { candidate: event.candidate } });
+  peer.oniceconnectionstatechange = () => diag(`viewer ${shortId(viewerId)}: network path ${peer.iceConnectionState}`);
   peer.onconnectionstatechange = () => {
+    diag(`viewer ${shortId(viewerId)}: connection ${peer.connectionState}`);
     if (peer.connectionState === 'failed') note('a LAN viewer connection failed');
     if (['failed', 'closed'].includes(peer.connectionState)) removePeer(viewerId);
   };
@@ -117,6 +132,7 @@ async function createPeer(viewerId) {
 function removePeer(viewerId) {
   peers.get(viewerId)?.close();
   peers.delete(viewerId);
+  senderHistory.delete(viewerId);
   waitingViewers.delete(viewerId);
   updateViewerCount();
 }
@@ -138,19 +154,23 @@ async function handleSignal(message) {
 
 function connect() {
   socket = new WebSocket(socketUrl());
-  socket.onopen = () => send({ type: 'hello', role: 'host', token });
+  socket.onopen = () => { diag('signalling connected'); send({ type: 'hello', role: 'host', token }); };
   socket.onmessage = async event => {
     try {
       const message = JSON.parse(event.data);
       if (message.type === 'viewer-joined') {
+        diag(`viewer ${shortId(message.viewerId)}: joined${stream ? '' : ', waiting for a broadcast'}`);
         if (stream) await createPeer(message.viewerId);
         else { waitingViewers.add(message.viewerId); updateViewerCount(); }
       }
-      if (message.type === 'viewer-left') removePeer(message.viewerId);
+      if (message.type === 'viewer-left') { diag(`viewer ${shortId(message.viewerId)}: left`); removePeer(message.viewerId); }
       if (message.type === 'signal') await handleSignal(message);
+      // Diagnostics build: what the viewer's own browser measures (see server.js).
+      if (message.type === 'viewer-report') diag(`viewer ${shortId(message.viewerId)} reports: ${describeReport(message.payload)}`);
     } catch (error) { setError(`Connection error: ${error.message}`); }
   };
   socket.onclose = event => {
+    diag(`signalling closed (${event.code})`);
     for (const id of [...peers.keys()]) removePeer(id);
     waitingViewers.clear();
     updateViewerCount();
@@ -174,6 +194,7 @@ function startMeter(audioTrack) {
     analyser.getFloatTimeDomainData(samples);
     let peak = 0;
     for (const sample of samples) peak = Math.max(peak, Math.abs(sample));
+    meterPeak = Math.max(meterPeak, peak);
     // Perceptual curve so quiet program audio is still visibly alive.
     const level = audioTrack.enabled ? Math.min(1, Math.sqrt(peak) * 1.15) : 0;
     meter.push(level);
@@ -197,6 +218,46 @@ async function sampleUplink() {
   previousSample = now;
 }
 
+/**
+ * Diagnostics build: every five seconds on air, where the picture and the sound are along their way
+ * from capture to each viewer. A stage that reports nothing, or only silence, is where it stopped.
+ */
+async function reportProgress() {
+  const now = performance.now();
+  const seconds = reportedAt ? (now - reportedAt) / 1000 : 5;
+  reportedAt = now;
+  const video = stream?.getVideoTracks()[0];
+  const audio = stream?.getAudioTracks()[0];
+  const actual = video?.getSettings() ?? {};
+  diag(`capture: video ${actual.width ?? '?'}x${actual.height ?? '?'} at ${Math.round(actual.frameRate ?? 0)} fps (${video?.readyState ?? 'missing'}${video?.muted ? ', paused by the system' : ''}), ${audio ? `audio track ${audio.readyState}${audio.enabled ? '' : ', muted by the host'}${audio.muted ? ', paused by the system' : ''}` : 'no audio track'}, ${viewerTotal()} viewer${viewerTotal() === 1 ? '' : 's'}, sending ${formatBitrate(uplinkRate)}`);
+  if (filteredAudio) {
+    const reading = { ...filteredAudio.clock, at: now };
+    const rendered = previousClock ? `${(reading.time - previousClock.time).toFixed(2)} s rendered in ${((now - previousClock.at) / 1000).toFixed(2)} s` : 'first reading';
+    previousClock = reading;
+    const worklet = heard.last
+      ? `received ${(heard.frames / 48000).toFixed(2)} s of audio, ${heard.last.ms} ms queued (cushion ${heard.last.targetMs} ms), ${Math.max(0, heard.last.underruns - previousUnderruns)} dropouts, ${heard.last.trimmedMs} ms trimmed so far, loudest ${decibels(heard.peak)}`
+      : 'NO REPORT (waiting for audio, or not running)';
+    if (heard.last) previousUnderruns = heard.last.underruns;
+    heard = { reports: 0, frames: 0, peak: 0, last: null };
+    diag(`audio path: clock ${reading.state}, ${rendered}; playback queue ${worklet}; level meter ${decibels(meterPeak)}`);
+    meterPeak = 0;
+  }
+  for (const [viewerId, peer] of peers) {
+    try {
+      const summary = summarizeSender(await peer.getStats(), senderHistory.get(viewerId), seconds);
+      senderHistory.set(viewerId, summary.state);
+      diag(`viewer ${shortId(viewerId)} (${peer.connectionState}): ${summary.text || 'no statistics yet'}`);
+    } catch (error) { diag(`viewer ${shortId(viewerId)}: statistics unavailable (${error.message})`); }
+  }
+  if (remote.connected) {
+    try {
+      const summary = summarizeSender(await remote.reports(), senderHistory.get('relay'), seconds);
+      senderHistory.set('relay', summary.state);
+      diag(`relay (${remote.viewers} viewer${remote.viewers === 1 ? '' : 's'}): ${summary.text || 'nothing published'}`);
+    } catch (error) { diag(`relay: statistics unavailable (${error.message})`); }
+  }
+}
+
 let beating = false;
 async function heartbeat() {
   if (beating) return;
@@ -217,6 +278,7 @@ async function pulse() {
     $('lockTag').textContent = `Lock ${fidelity.toFixed(2)}`;
     await sampleUplink();
     uplinkChart.push(uplinkRate);
+    if (diagnosing && ++beats % 5 === 0) await reportProgress();
   } else {
     $('elapsed').textContent = clock();
     $('timecodeLabel').textContent = 'Local';
@@ -244,6 +306,8 @@ async function pulse() {
 }
 
 const note = message => { try { void window.chdss.log?.(message); } catch { /* Diagnostics are optional. */ } };
+/** Detail that only the diagnostics build writes to its session log. */
+function diag(message) { if (diagnosing) note(message); }
 
 /** `reason` is recorded in the diagnostics log; event objects from DOM handlers count as a manual stop. */
 async function stopShare(reason) {
@@ -267,6 +331,9 @@ async function stopShare(reason) {
   uplinkChart.clear();
   previousBytes = new Map();
   previousSample = 0;
+  beats = 0; reportedAt = 0; meterPeak = 0; previousUnderruns = 0; previousClock = null;
+  heard = { reports: 0, frames: 0, peak: 0, last: null };
+  senderHistory.clear();
   document.body.classList.remove('on-air');
   $('preview').srcObject = null;
   $('previewFrame').classList.remove('has-video');
@@ -300,14 +367,20 @@ async function startShare() {
   setRoute({ source: 'done', capture: 'active' }, 'Acquiring capture…');
   let captured;
   try {
+    diag(`starting: ${$('source').value.split(':')[0]} source, preset ${$('preset').value}, ${$('quality').value === 'native' ? 'native resolution' : `${$('quality').value}p`} at ${$('frameRate').value} fps, cap ${$('bitrate').value} bps, audio ${$('includeAudio').checked ? 'on' : 'off'}`);
     await window.chdss.selectSource($('source').value);
     captured = await navigator.mediaDevices.getDisplayMedia(captureOptions(settings(), false));
+    diag('screen capture granted');
     captured.getVideoTracks()[0].onended = () => stopShare('capture ended during start');
     if ($('includeAudio').checked) {
       setRoute({ source: 'done', capture: 'done', audio: 'active' }, 'Opening filtered audio…');
       const audio = new FilteredAudio(window.chdss, {
         onFailure: message => { void stopShare(`audio failed: ${message}`); setError(`Sharing stopped: ${message}`); },
-        onBuffer: ({ ms }) => { $('audioBuffer').textContent = `Buffer ≈ ${ms} ms`; },
+        onBuffer: report => {
+          $('audioBuffer').textContent = `Buffer ≈ ${report.ms} ms`;
+          heard = { reports: heard.reports + 1, frames: heard.frames + (report.receivedFrames ?? 0), peak: Math.max(heard.peak, report.peak ?? 0), last: report };
+        },
+        onTrace: diag,
         // The helper heals capture hiccups by itself: say so instead of ending the broadcast.
         onStatus: ({ state }) => {
           if (!stream || state === 'admitted') return;
@@ -472,8 +545,21 @@ async function initialize() {
   $('fxToggle').onclick = () => filter.toggle();
   details = await window.chdss.details();
   token = details.hostToken;
+  diagnosing = Boolean(details.diagnostics);
   document.body.classList.add(`platform-${details.platform}`);
-  $('versionLabel').textContent = `CHDSS ${details.version ?? ''} · private · no trackers`;
+  $('versionLabel').textContent = diagnosing ? `CHDSS ${details.version ?? ''} · diagnostics build · session logged` : `CHDSS ${details.version ?? ''} · private · no trackers`;
+  if (diagnosing) {
+    $('versionLabel').title = `This build records what it does in ${details.diagnostics}. Help → Show Diagnostics Log opens it.`;
+    diag(`studio ready: ${navigator.userAgent}`);
+    document.addEventListener('visibilitychange', () => diag(`studio window is now ${document.visibilityState}`));
+    // Headphones plugged in or a device switched: a frequent moment for audio to change or stop.
+    navigator.mediaDevices?.addEventListener?.('devicechange', async () => {
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        diag(`audio devices changed: ${devices.filter(device => device.kind === 'audiooutput').length} outputs, ${devices.filter(device => device.kind === 'audioinput').length} inputs`);
+      } catch { diag('audio devices changed'); }
+    });
+  }
   $('shareShortcut').textContent = details.platform === 'darwin' ? '⌘⇧S' : 'Ctrl⇧S';
   // A decorative per-launch label; deliberately unrelated to any pairing secret.
   const label = `CH-${String(details.version ?? '3').split('.')[0]}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
@@ -525,5 +611,8 @@ async function initialize() {
   await refreshSources();
 }
 
+// Faults the studio itself runs into belong in the log of every build.
+window.addEventListener('error', event => note(`studio error: ${event.message} (${String(event.filename ?? '').split('/').pop()}:${event.lineno ?? '?'})`));
+window.addEventListener('unhandledrejection', event => note(`studio unhandled rejection: ${event.reason?.message ?? event.reason}`));
 window.addEventListener('beforeunload', () => { closing = true; socket?.close(); stream?.getTracks().forEach(track => track.stop()); void remote.disconnect(); });
 initialize().catch(error => setError(error.message));

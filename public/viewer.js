@@ -12,6 +12,8 @@ export function createViewer(env = globalThis, options = {}) {
   let candidates = [], media, generation = 0, retries = 0, signalQueue = Promise.resolve();
   let mediaStartedAt = 0, lastActivity = Date.now(), badgeText = 'Connecting', live = false;
   let latest = {};
+  // Set by a host running the diagnostics build: it asks viewers what their browser receives.
+  let reporting = false, reported = false;
   const listeners = [];
   const on = (target, event, handler) => { target.addEventListener(event, handler); listeners.push(() => target.removeEventListener(event, handler)); };
   const show = (id, visible) => $(id).classList.toggle('hidden', !visible);
@@ -176,7 +178,7 @@ export function createViewer(env = globalThis, options = {}) {
 
   function startStats() {
     env.clearInterval(statsTimer);
-    let previous;
+    let previous, previousAudio, beats = 0;
     statsTimer = env.setInterval(async () => {
       try {
         let reports;
@@ -189,9 +191,10 @@ export function createViewer(env = globalThis, options = {}) {
           }
         }
         if (!media) return;
-        let inbound, pair;
+        let inbound, pair, audio;
         reports?.forEach(report => {
           if (report.type === 'inbound-rtp' && (report.kind === 'video' || report.mediaType === 'video')) inbound = report;
+          if (report.type === 'inbound-rtp' && (report.kind === 'audio' || report.mediaType === 'audio')) audio = report;
           if (report.type === 'candidate-pair' && report.state === 'succeeded' && (report.nominated || report.selected)) pair = report;
         });
         const size = video.videoWidth ? `${video.videoWidth}×${video.videoHeight}` : 'Waiting for frames';
@@ -218,6 +221,20 @@ export function createViewer(env = globalThis, options = {}) {
           dropped: inbound?.framesDropped
         };
         previous = inbound;
+        if (reporting && peer && ++beats % 5 === 0) {
+          const heard = key => audio && previousAudio?.id === audio.id ? Math.max(0, (audio[key] ?? 0) - (previousAudio[key] ?? 0)) : undefined;
+          send({ type: 'report', payload: {
+            connection: peer.connectionState, picture: `${video.videoWidth}x${video.videoHeight}`, fps,
+            videoKbps: bitrate === undefined ? undefined : Math.round(bitrate / 1000), videoLossPercent: latest.loss === undefined ? undefined : Number(latest.loss), jitterMs: latest.jitter, framesDropped: latest.dropped,
+            audioPackets: heard('packetsReceived'), audioKbps: heard('bytesReceived') === undefined ? undefined : Math.round(heard('bytesReceived') * 8 / 5000), audioLevel: audio?.audioLevel === undefined ? undefined : Math.round(audio.audioLevel * 1000) / 1000,
+            audioConcealed: heard('concealedSamples'), audioLost: heard('packetsLost'),
+            muted: video.muted, volume: Math.round(video.volume * 100), paused: video.paused, page: document.visibilityState,
+            tracks: media.getTracks().map(track => `${track.kind}:${track.readyState}${track.muted ? ':silent' : ''}`).join(' '),
+            browser: reported ? undefined : String(env.navigator?.userAgent ?? 'unknown').slice(0, 160)
+          } });
+          reported = true;
+          previousAudio = audio;
+        }
         fpsFlaps.set(fps ?? 0);
         if (bitrate !== undefined) chart.push(bitrate);
         $('lockScore').textContent = `Signal ${(lossRatio === undefined ? 0.99 : Math.min(0.99, 1 - lossRatio)).toFixed(2)}`;
@@ -281,7 +298,7 @@ export function createViewer(env = globalThis, options = {}) {
       signalQueue = signalQueue.then(async () => {
         if (current !== socket || disposed) return;
         const message = JSON.parse(event.data);
-        if (message.type === 'ready') { retries = 0; badge('Waiting for broadcast'); waiting('Your host will be right with you.', 'The screen appears here the moment your host starts sharing.'); show('retryButton', false); }
+        if (message.type === 'ready') { reporting = message.reports === true; retries = 0; badge('Waiting for broadcast'); waiting('Your host will be right with you.', 'The screen appears here the moment your host starts sharing.'); show('retryButton', false); }
         if (message.type === 'signal') await handleSignal(message.payload);
         if (['host-left', 'stream-stopped'].includes(message.type)) { resetPeer(); badge('Waiting for broadcast'); waiting('The broadcast has stopped.', 'Stay here to reconnect automatically when your host shares again.'); }
         if (message.type === 'error') { badge('Connection declined', 'error'); waiting('Could not join this broadcast.', message.message || 'Ask your host for a new invite link.'); }

@@ -121,6 +121,18 @@ Native implementation and acceptance tests: [macOS](native/macos/README.md), [Wi
 
 The studio says why (the window closed, the system ended the capture, filtered audio failed), and **Help → Show Diagnostics Log** opens a local `chdss.log` with timestamped share starts and stops, audio recoveries and failures. The log stays on your computer, is capped at about 2 MB, and never contains invitation links, passwords, keys or window titles. Attach it when reporting a problem.
 
+### Diagnostics build for Windows
+
+When a problem cannot be explained from that short log (sound that stops in the middle of a share, for example), use `CHDSS-*-Windows-Portable-Diagnostics.exe` from the release instead of the regular executable. It is the same application, and it writes down everything it does:
+
+- **One log file per launch**, named `CHDSS-session-<date>_<time>.log`, in a `CHDSS-Logs` folder next to the `.exe`. If that folder cannot be written, the log goes to `%APPDATA%\CHDSS\logs\sessions`. **Help → Show Diagnostics Log** shows the file of the running session, and the window title and the studio's top bar say that this build is logging.
+- **What it records:** the computer (Windows version, processor, memory, displays, graphics adapter), every step of starting and stopping a share, each viewer connecting and leaving, and what the audio helper decides: which applications are playing, which are captured and why one is not, every capture stream that opens, breaks or closes, output device changes, and the start and end of every silence longer than three seconds.
+- **Every five seconds on air** it notes where picture and sound are along their way: the level leaving the audio helper, what reaches the studio window, the playback queue, what is sent to each viewer (resolution, frame rate, bitrate, what limits quality, loss), and what each local-network viewer's browser reports receiving, including whether it is muted there. A stage that shows silence or nothing is where the sound stopped.
+- **What it leaves out:** invitation links and codes, passwords, publisher keys and window titles. It does contain the names of running programs that play audio, the names of your audio devices, the folder CHDSS runs from, your local network addresses and the browser version of viewers. Nothing is uploaded: the files stay where they are until you send or delete them.
+- A session stops logging at 32 MB, and the 50 most recent session files are kept.
+
+To reproduce a problem: start the diagnostics executable, share until it happens, note the time, quit CHDSS, and send the newest file from `CHDSS-Logs`. The regular build can write the same log when started with the environment variable `CHDSS_DIAGNOSTICS=1` (also on macOS, where the audio helper does not add its own lines).
+
 ## Network and security model
 
 CHDSS listens on all local interfaces on TCP port `41730` by default. Set another port before launch:

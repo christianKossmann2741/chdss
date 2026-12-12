@@ -73,6 +73,16 @@ export class RelayPublisher {
     return counters;
   }
 
+  /** Diagnostics build: the full statistics of every published track. */
+  async reports() {
+    const list = [];
+    for (const publication of this.#room?.localParticipant?.trackPublications?.values() ?? []) {
+      const report = await publication.track?.sender?.getStats?.();
+      if (report) list.push(report);
+    }
+    return list;
+  }
+
   setAudioEnabled(enabled) { for (const track of this.#tracks) if (track.kind === 'audio') track.enabled = enabled; }
 
   async unpublish() {

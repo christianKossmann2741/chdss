@@ -25,9 +25,12 @@ class FilteredAudioProcessor extends AudioWorkletProcessor {
     this.underruns = 0;
     this.fadeFrame = 0; // Where the audio skipped by a trim continues, while it fades out.
     this.fadeLeft = 0;
+    this.receivedFrames = 0; // Since the last report: what arrived, and the loudest sample played.
+    this.peak = 0;
     this.port.onmessage = event => {
       const pcm = event.data;
       if (!(pcm instanceof Float32Array) || pcm.length % 2 || pcm.length > 19200) return;
+      this.receivedFrames += pcm.length / 2;
       if (this.received) this.worstGap = Math.max(this.worstGap, Math.min(this.sinceArrival, this.ceiling));
       this.received = true;
       this.sinceArrival = 0;
@@ -73,7 +76,9 @@ class FilteredAudioProcessor extends AudioWorkletProcessor {
       this.queuedFrames -= excess;
       this.trimmedFrames += excess;
     }
-    this.port.postMessage?.({ type: 'buffer', queuedFrames: this.queuedFrames, trimmedFrames: this.trimmedFrames, targetFrames: this.target, underruns: this.underruns });
+    this.port.postMessage?.({ type: 'buffer', queuedFrames: this.queuedFrames, trimmedFrames: this.trimmedFrames, targetFrames: this.target, underruns: this.underruns, receivedFrames: this.receivedFrames, peak: this.peak });
+    this.receivedFrames = 0;
+    this.peak = 0;
     this.windowFrames = 0;
     this.windowMin = Infinity;
   }
@@ -96,6 +101,8 @@ class FilteredAudioProcessor extends AudioWorkletProcessor {
         let sample = this.ring[this.readFrame * 2 + index];
         if (this.fadeLeft) sample = sample * (1 - old) + this.ring[this.fadeFrame * 2 + index] * old;
         channels[channel][frame] = sample;
+        const level = sample < 0 ? -sample : sample;
+        if (level > this.peak) this.peak = level;
       }
       if (this.fadeLeft) { this.fadeFrame = (this.fadeFrame + 1) % this.capacity; this.fadeLeft--; }
       this.readFrame = (this.readFrame + 1) % this.capacity;

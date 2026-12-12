@@ -21,8 +21,14 @@ function staticPath(pathname) {
   return join(publicDir, clean);
 }
 
-export async function createShareServer({ port = 41730, token, hostToken = randomBytes(32).toString('base64url'), host }) {
+/**
+ * `observe(event, details)` is told who connects and leaves (never a token), for the diagnostics build's
+ * session log. With `reports`, viewers are asked for their own playback statistics, which are passed to
+ * the host and nowhere else; without it such messages are refused like any unknown message.
+ */
+export async function createShareServer({ port = 41730, token, hostToken = randomBytes(32).toString('base64url'), host, reports = false, observe = () => {} }) {
   if (!token) throw new Error('A pairing token is required');
+  const notify = (event, details = {}) => { try { observe(event, details); } catch { /* An observer must never disturb signalling. */ } };
   let broadcaster = null;
   const viewers = new Map();
   const peers = new Map();
@@ -80,7 +86,8 @@ export async function createShareServer({ port = 41730, token, hostToken = rando
     const origin = request.headers.origin;
     let sameOrigin = !origin;
     try { if (origin) sameOrigin = new URL(origin).host === request.headers.host; } catch { /* Invalid origins fail closed. */ }
-    if (!sameOrigin || wss.clients.size > 64) { socket.close(1008, 'Connection refused'); return; }
+    const address = request.socket.remoteAddress;
+    if (!sameOrigin || wss.clients.size > 64) { notify('connection refused', { address, reason: sameOrigin ? 'too many connections' : 'foreign origin' }); socket.close(1008, 'Connection refused'); return; }
     socket.isAlive = true;
     socket.on('pong', () => { socket.isAlive = true; });
     let role = null;
@@ -89,10 +96,11 @@ export async function createShareServer({ port = 41730, token, hostToken = rando
     deadline.unref();
     let windowStart = Date.now();
     let messageCount = 0;
+    let lastReport = 0;
 
     socket.on('message', raw => {
       if (Date.now() - windowStart > 1000) { windowStart = Date.now(); messageCount = 0; }
-      if (++messageCount > 100) { socket.close(1008, 'Rate limited'); return; }
+      if (++messageCount > 100) { notify('rate limited', { address, role, viewerId }); socket.close(1008, 'Rate limited'); return; }
       let message;
       try { message = JSON.parse(raw.toString()); } catch {
         send(socket, { type: 'error', code: 'bad-message', message: 'Invalid JSON' });
@@ -107,6 +115,7 @@ export async function createShareServer({ port = 41730, token, hostToken = rando
         if (message.type !== 'hello' || !['host', 'viewer'].includes(message.role) || (message.role === 'host' && !local) || !sameToken(message.token, message.role === 'host' ? hostToken : token)) {
           send(socket, { type: 'error', code: 'unauthorized', message: 'Invalid pairing code' });
           socket.close(1008, 'Unauthorized');
+          notify('unauthorized', { address });
           return;
         }
         clearTimeout(deadline);
@@ -115,18 +124,29 @@ export async function createShareServer({ port = 41730, token, hostToken = rando
           if (broadcaster && broadcaster !== socket) broadcaster.close(1012, 'Host replaced');
           broadcaster = socket;
           send(socket, { type: 'ready', role: 'host' });
+          notify('host connected', { viewers: viewers.size });
           for (const id of viewers.keys()) send(socket, { type: 'viewer-joined', viewerId: id });
         } else {
           viewerId = randomUUID();
           viewers.set(viewerId, socket);
           peers.set(socket, viewerId);
-          send(socket, { type: 'ready', role: 'viewer', id: viewerId });
+          send(socket, { type: 'ready', role: 'viewer', id: viewerId, ...(reports ? { reports: true } : {}) });
+          notify('viewer joined', { viewerId, address, viewers: viewers.size });
           if (broadcaster) send(broadcaster, { type: 'viewer-joined', viewerId });
         }
         return;
       }
       if (role === 'host' && message.type === 'stream-stopped') {
         for (const viewer of viewers.values()) send(viewer, { type: 'host-left' });
+        return;
+      }
+      if (reports && role === 'viewer' && message.type === 'report') {
+        // At most one small report every two seconds per viewer; anything else is dropped silently.
+        const now = Date.now();
+        if (now - lastReport >= 2000 && raw.length <= 2048 && broadcaster && message.payload && typeof message.payload === 'object' && !Array.isArray(message.payload)) {
+          lastReport = now;
+          send(broadcaster, { type: 'viewer-report', viewerId, payload: message.payload });
+        }
         return;
       }
       if (message.type !== 'signal' || typeof message.payload !== 'object' || message.payload === null) {
@@ -145,12 +165,14 @@ export async function createShareServer({ port = 41730, token, hostToken = rando
       clearTimeout(deadline);
       if (socket === broadcaster) {
         broadcaster = null;
+        notify('host disconnected', { viewers: viewers.size });
         for (const viewer of viewers.values()) send(viewer, { type: 'host-left' });
       }
       const id = peers.get(socket);
       if (id) {
         peers.delete(socket);
         viewers.delete(id);
+        notify('viewer left', { viewerId: id, address, viewers: viewers.size });
         if (broadcaster) send(broadcaster, { type: 'viewer-left', viewerId: id });
       }
     });
@@ -158,7 +180,7 @@ export async function createShareServer({ port = 41730, token, hostToken = rando
 
   const heartbeat = setInterval(() => {
     for (const socket of wss.clients) {
-      if (!socket.isAlive) { socket.terminate(); continue; }
+      if (!socket.isAlive) { notify('connection timed out', { viewerId: peers.get(socket) }); socket.terminate(); continue; }
       socket.isAlive = false;
       socket.ping();
     }

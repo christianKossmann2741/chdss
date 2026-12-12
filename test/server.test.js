@@ -104,3 +104,50 @@ test('signaling rejects oversized and unexpected messages', async (t) => {
   socket.send(JSON.stringify({ type: 'admin-now-please' }));
   assert.deepEqual(await nextMessage(socket), { type: 'error', code: 'bad-message', message: 'Unsupported message' });
 });
+
+test('viewer reports reach only the host, only in the diagnostics build, and connections are observed without tokens', async t => {
+  const seen = [];
+  const share = await createShareServer({ port: 0, token: 'right-token', hostToken: 'host-secret', host: '127.0.0.1', reports: true, observe: (event, details) => seen.push([event, details]) });
+  t.after(() => share.close());
+  const host = await openSocket(share.wsUrl);
+  host.send(JSON.stringify({ type: 'hello', role: 'host', token: 'host-secret' }));
+  assert.deepEqual(await nextMessage(host), { type: 'ready', role: 'host' });
+  const viewer = await openSocket(share.wsUrl);
+  viewer.send(JSON.stringify({ type: 'hello', role: 'viewer', token: 'right-token' }));
+  const ready = await nextMessage(viewer);
+  assert.equal(ready.reports, true);
+  assert.deepEqual(await nextMessage(host), { type: 'viewer-joined', viewerId: ready.id });
+
+  viewer.send(JSON.stringify({ type: 'report', payload: { fps: 60, muted: false } }));
+  assert.deepEqual(await nextMessage(host), { type: 'viewer-report', viewerId: ready.id, payload: { fps: 60, muted: false } });
+  // A second report inside two seconds, an oversized one and a malformed one are dropped; signalling still works.
+  viewer.send(JSON.stringify({ type: 'report', payload: { fps: 59 } }));
+  viewer.send(JSON.stringify({ type: 'report', payload: { text: 'x'.repeat(4000) } }));
+  viewer.send(JSON.stringify({ type: 'report', payload: [1, 2, 3] }));
+  viewer.send(JSON.stringify({ type: 'signal', payload: { candidate: 'after-reports' } }));
+  assert.deepEqual(await nextMessage(host), { type: 'signal', viewerId: ready.id, payload: { candidate: 'after-reports' } });
+  // A host cannot be made to relay a "report" to itself, and viewers never receive one.
+  host.send(JSON.stringify({ type: 'report', payload: { fps: 1 } }));
+  assert.equal((await nextMessage(host)).code, 'bad-message');
+
+  viewer.close();
+  assert.deepEqual(await nextMessage(host), { type: 'viewer-left', viewerId: ready.id });
+  host.close();
+  const events = seen.map(([event]) => event);
+  assert.deepEqual(events.slice(0, 3), ['host connected', 'viewer joined', 'viewer left']);
+  assert.equal(seen[1][1].viewerId, ready.id);
+  assert.match(String(seen[1][1].address), /127\.0\.0\.1/);
+  assert.doesNotMatch(JSON.stringify(seen), /right-token|host-secret/);
+});
+
+test('the regular build neither asks for viewer reports nor accepts them', async t => {
+  const share = await createShareServer({ port: 0, token: 'right-token', hostToken: 'host-secret', host: '127.0.0.1', observe: () => { throw new Error('an observer must not break signalling'); } });
+  t.after(() => share.close());
+  const viewer = await openSocket(share.wsUrl);
+  viewer.send(JSON.stringify({ type: 'hello', role: 'viewer', token: 'right-token' }));
+  const ready = await nextMessage(viewer);
+  assert.deepEqual(Object.keys(ready).sort(), ['id', 'role', 'type']);
+  viewer.send(JSON.stringify({ type: 'report', payload: { fps: 60 } }));
+  assert.equal((await nextMessage(viewer)).code, 'bad-message');
+  viewer.close();
+});

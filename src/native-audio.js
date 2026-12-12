@@ -18,12 +18,17 @@ const cancelled = () => new Error('Audio capture startup cancelled.');
  * hiccup in the OS capture service costs a moment of silence rather than the whole broadcast. Only
  * failures the helper marks as final (a `code`: the shared window closed, permission was revoked…)
  * or repeated crashes end the capture.
+ *
+ * `trace` events describe each step (launch, readiness, the helper's own diagnostic lines, exit) for
+ * the diagnostics build's session log; nobody listens otherwise. `helperArguments` are appended to the
+ * helper's command line (`--diagnostics` makes the Windows helper report what it does).
  */
 export class NativeAudioCapture extends EventEmitter {
-  constructor({ spawn = spawnProcess, helperPath = audioHelperPath(), startupTimeout = 15_000, restartLimit = 4, restartWindow = 60_000, restartDelay = 300 } = {}) {
+  constructor({ spawn = spawnProcess, helperPath = audioHelperPath(), startupTimeout = 15_000, restartLimit = 4, restartWindow = 60_000, restartDelay = 300, helperArguments = [] } = {}) {
     super();
     this.spawn = spawn;
     this.helperPath = helperPath;
+    this.helperArguments = helperArguments;
     this.startupTimeout = startupTimeout;
     this.restartLimit = restartLimit;
     this.restartWindow = restartWindow;
@@ -48,10 +53,15 @@ export class NativeAudioCapture extends EventEmitter {
   /** Spawns one helper for the session. Resolves when it is ready; later losses go to `lost`. */
   launch(session) {
     const { captureId } = session;
+    const trace = message => this.emit('trace', { captureId, message });
+    const launched = Date.now();
     let child;
-    try { child = this.spawn(this.helperPath, ['--source', session.sourceId], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }); }
-    catch (error) { return Promise.reject(new Error(`Filtered system audio could not start: ${error.message}`)); }
+    try { child = this.spawn(this.helperPath, ['--source', session.sourceId, ...this.helperArguments], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }); }
+    catch (error) { trace(`helper could not be launched: ${error.message}`); return Promise.reject(new Error(`Filtered system audio could not start: ${error.message}`)); }
     this.child = child;
+    trace(`helper launched (pid ${child.pid ?? 'unknown'}) for ${session.sourceId}${this.helperArguments.length ? ` with ${this.helperArguments.join(' ')}` : ''}`);
+    // Reported for every helper, also one that was stopped on purpose or replaced.
+    child.once('exit', (code, signal) => trace(`helper exited (pid ${child.pid ?? 'unknown'}, ${signal ?? `code ${code}`}) after ${((Date.now() - launched) / 1000).toFixed(1)} s`));
     return new Promise((resolve, reject) => {
       let ready = false;
       let settled = false;
@@ -87,8 +97,10 @@ export class NativeAudioCapture extends EventEmitter {
         while ((end = status.indexOf('\n')) >= 0) {
           const line = status.slice(0, end); status = status.slice(end + 1);
           let message;
-          try { message = JSON.parse(line); } catch { continue; /* OS diagnostics are not audio. */ }
+          try { message = JSON.parse(line); } catch { if (line.trim()) trace(`helper stderr: ${line.trim().slice(0, 500)}`); continue; /* OS diagnostics are not audio. */ }
+          if (message?.type === 'log') { trace(`helper: ${String(message.message ?? '').slice(0, 2000)}`); continue; }
           if (message?.type === 'error') {
+            trace(`helper error: ${String(message.message ?? '').slice(0, 500)}${typeof message.code === 'string' && message.code ? ` [${message.code.slice(0, 64)}]` : ''}`);
             const error = new Error(String(message.message ?? 'Native audio filtering failed.').slice(0, 4096));
             // A coded error is the helper's verdict that retrying cannot help.
             if (typeof message.code === 'string' && message.code) { error.final = true; error.code = message.code.slice(0, 64); }
@@ -103,6 +115,7 @@ export class NativeAudioCapture extends EventEmitter {
             ready = true; settled = true;
             clearTimeout(deadline);
             this.cancelStart = null;
+            trace(`helper ready after ${Date.now() - launched} ms: ${message.scope} audio`);
             resolve({ scope: message.scope });
           }
         }
@@ -133,7 +146,9 @@ export class NativeAudioCapture extends EventEmitter {
     }
     session.restarts.push(now);
     this.emit('status', { captureId: session.captureId, state: 'recovering', message: error.message });
-    void this.relaunch(session, this.restartDelay * 2 ** (session.restarts.length - 1));
+    const delay = this.restartDelay * 2 ** (session.restarts.length - 1);
+    this.emit('trace', { captureId: session.captureId, message: `relaunching the helper in ${delay} ms (attempt ${session.restarts.length} of ${this.restartLimit} within ${this.restartWindow / 1000} s): ${error.message}` });
+    void this.relaunch(session, delay);
   }
 
   async relaunch(session, delay) {

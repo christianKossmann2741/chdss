@@ -18,6 +18,8 @@
     "test:install": "node --test test/install.test.js",
     "predist:win": "npm run build:web && node scripts/build-native.js --platform win32 --arch x64",
     "dist:win": "electron-builder --win portable --x64",
+    "predist:win:diagnostics": "npm run build:web && node scripts/build-native.js --platform win32 --arch x64",
+    "dist:win:diagnostics": "node scripts/dist-diagnostics.js",
     "predist:mac": "npm run build:web && node scripts/build-native.js --platform darwin --arch arm64",
     "dist:mac": "electron-builder --mac dir --arm64",
     "dist:server": "npm run build:web && node scripts/package-server.js"
