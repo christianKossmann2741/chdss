@@ -1,6 +1,8 @@
 #pragma once
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -333,6 +335,29 @@ public:
   }
   std::int64_t advance() { auto start = frame_; frame_ += quantum; return start; }
 };
+// Diagnostics: a peak sample value as a level relative to full scale.
+inline std::string decibels(float peak) {
+  if (!(peak > 0)) return "-inf dB";
+  char text[32];
+  std::snprintf(text, sizeof(text), "%.1f dB", 20.0 * std::log10(static_cast<double>(peak)));
+  return text;
+}
+// Diagnostics: why an application that is playing audio is not part of a screen share's audio.
+// Empty when one of the `captured` application roots covers it.
+inline std::string not_captured(const Lineage& lineage, std::uint32_t pid, const std::vector<std::uint32_t>& captured) {
+  auto p = lineage.find(pid);
+  if (!p || !p->alive) return "the process has exited";
+  auto verdict = lineage.verdict(pid);
+  if (verdict == Verdict::excluded) return "excluded (Discord, CHDSS, or started by one of them)";
+  if (verdict == Verdict::uncertain) return "its ancestry cannot be established";
+  if (!verified(p)) return "its executable path cannot be read";
+  std::uint32_t root = 0;
+  try { root = lineage.application_root(pid); } catch (const std::exception&) { return "its application cannot be identified"; }
+  if (lineage.denied(root)) return "its application is excluded";
+  if (!lineage.safe_tree(root)) return "its application also runs an excluded process";
+  for (auto other : captured) if (lineage.descendant(root, other)) return {};
+  return "waiting to be captured";
+}
 inline std::vector<float> mix(const std::vector<std::vector<float>>& inputs, std::size_t frames) {
   std::vector<float> out(frames * 2, 0.0f);
   for (auto& input : inputs) {

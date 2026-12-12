@@ -215,6 +215,37 @@ int main() { try {
     CHECK(!fresh.ready(origin + delay, origin + delay));
     CHECK(fresh.ready(origin + delay + 100000, origin + delay));
   }
+  {
+    // Diagnostics: levels are reported relative to full scale, and silence is not an error.
+    CHECK(decibels(0.0f) == "-inf dB");
+    CHECK(decibels(1.0f) == "0.0 dB");
+    CHECK(decibels(0.5f) == "-6.0 dB");
+    CHECK(decibels(-1.0f) == "-inf dB");
+    // Diagnostics: every application that plays but is not heard gets a reason; a captured one gets none.
+    Processes tree = {
+      {1, 0, 1, "c:/windows/explorer.exe"},
+      {10, 1, 2, "c:/chrome/chrome.exe"},
+      {11, 10, 3, "c:/chrome/chrome.exe"},
+      {20, 1, 2, "c:/discord/discord.exe"},
+      {21, 20, 3, "c:/utility/worker.exe"},
+      {30, 1, 2, "c:/chdss/chdss.exe"},
+      {40, 1, 2, "c:/music/music.exe"},
+      {50, 1, 2, "c:/game/game.exe"},
+      {51, 50, 3, "c:/discord/discord.exe"},
+      {60, 1, 2, ""}
+    };
+    Lineage lineage(tree, 30);
+    std::vector<std::uint32_t> captured = {10};
+    CHECK(not_captured(lineage, 11, captured).empty());
+    CHECK(not_captured(lineage, 10, captured).empty());
+    CHECK(not_captured(lineage, 20, captured).find("excluded") == 0);
+    CHECK(not_captured(lineage, 21, captured).find("excluded") == 0);
+    CHECK(not_captured(lineage, 30, captured).find("excluded") == 0);
+    CHECK(not_captured(lineage, 40, captured) == "waiting to be captured");
+    CHECK(not_captured(lineage, 50, captured) == "its application also runs an excluded process");
+    CHECK(not_captured(lineage, 60, captured) == "its ancestry cannot be established");
+    CHECK(not_captured(lineage, 999, captured) == "the process has exited");
+  }
   std::cout << "{\"type\":\"test-result\",\"suite\":\"windows-audio-policy\",\"success\":true}\n";
   return 0;
 } catch (const std::exception& e) {
