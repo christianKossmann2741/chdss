@@ -3,6 +3,7 @@
 #include <stdexcept>
 using namespace chdss;
 static_assert(OutputClock::default_delay <= 1000000, "lookahead is audible latency; keep it at or under 100 ms");
+static_assert(Timeline::settled == 200000 && Timeline::settled < OutputClock::default_delay, "the placement margin must fit inside the lookahead");
 #define CHECK(x) do { if (!(x)) throw std::runtime_error(#x); } while (0)
 int main() { try {
   CHECK(process_loopback_candidate(10, 19041)); // updated Windows 10 version 2004
@@ -54,11 +55,127 @@ int main() { try {
   for (auto& q : reused) if (q.pid == 60) q = {60, 1, 100, "c:/music/music.exe"};
   remembered = history.update(reused, 31);
   CHECK(denied_process(remembered, 61, 31)); // Discord's differently-named orphan remains excluded after parent PID reuse
-  Timeline t;
-  t.push({100, {0.25f, -0.25f, 0.5f, -0.5f}});
-  auto output = t.take(99, 4);
-  CHECK((output == std::vector<float>{0, 0, 0.25f, -0.25f, 0.5f, -0.5f, 0, 0}));
-  CHECK((t.take(104, 2) == std::vector<float>{0, 0, 0, 0}));
+  {
+    // Windows hides the path of system processes from an ordinary user, but their age and executable
+    // name are always known. That is enough to tell a real parent from a reused PID.
+    auto service = [](std::uint32_t pid, std::uint32_t parent, std::uint64_t created, const char* name) { return Process{pid, parent, created, "", false, name}; };
+    Processes q = {
+      service(4, 0, 1, "System"), service(600, 4, 2, "wininit.exe"), service(700, 600, 3, "services.exe"),
+      service(800, 700, 4, "svchost.exe"),
+      {1000, 900, 10, "c:/windows/explorer.exe"},       // userinit (900) exited long ago
+      {1100, 1000, 20, "c:/games/game.exe"},
+      {1200, 800, 21, "c:/store/spotify.exe"},         // Store apps are started by a system service
+      {1300, 1250, 22, "c:/apps/player.exe"},          // started by a launcher (1250) that exited
+      {31, 1000, 23, "c:/chdss/chdss-audio.exe"}
+    };
+    CHECK((display_roots(q, {1100, 1200, 1300}, 31) == std::vector<std::uint32_t>{1100, 1200, 1300}));
+    // A service is started later and receives the PID the exited launcher or userinit once had.
+    // This used to exclude the application, or everything started from Explorer, for good.
+    q.push_back(service(1250, 700, 500, "svchost.exe"));
+    q.push_back(service(900, 700, 501, "WmiPrvSE.exe"));
+    CHECK(!denied_process(q, 1000, 31) && !denied_process(q, 1100, 31) && !denied_process(q, 1300, 31));
+    CHECK((display_roots(q, {1100, 1200, 1300}, 31) == std::vector<std::uint32_t>{1100, 1200, 1300}));
+    ProcessHistory memory;
+    for (int pass = 0; pass < 3; ++pass)
+      for (auto& entry : memory.update(q, 31)) CHECK(entry.excluded == (entry.pid == 31));
+    // Discord is recognised by name even when its path cannot be read, and so are its children.
+    q.push_back(service(2000, 1000, 600, "Discord.exe"));
+    q.push_back({2001, 2000, 601, "c:/discord/overlay-helper.exe"});
+    CHECK(denied_process(q, 2000, 31) && denied_process(q, 2001, 31));
+    CHECK((display_roots(q, {1100, 2001}, 31) == std::vector<std::uint32_t>{1100}));
+    // An application that itself started Discord cannot be captured as a tree while Discord lives...
+    q.push_back(service(2100, 1300, 700, "DiscordPTB.exe"));
+    CHECK((display_roots(q, {1100, 1300}, 31) == std::vector<std::uint32_t>{1100}));
+    // ...but an exited process makes no sound: it must not silence its former parent forever.
+    for (auto& entry : q) if (entry.pid == 2100) entry.alive = false;
+    CHECK((display_roots(q, {1100, 1300}, 31) == std::vector<std::uint32_t>{1100, 1300}));
+    // A process whose age is unknown is still treated with suspicion, but only while that lasts.
+    Processes unsure = {{1000, 0, 10, "c:/windows/explorer.exe"}, {5000, 1000, 0, ""}, {5001, 5000, 30, "c:/apps/tool.exe"}, {31, 1000, 23, "c:/chdss/chdss-audio.exe"}};
+    ProcessHistory cautious;
+    auto first = cautious.update(unsure, 31);
+    CHECK(denied_process(first, 5001, 31) && !process(first, 5001)->excluded);
+    unsure[1] = {5000, 1000, 25, "c:/apps/launcher.exe"};
+    auto second = cautious.update(unsure, 31);
+    CHECK(!denied_process(second, 5001, 31));
+    CHECK((display_roots(second, {5001}, 31) == std::vector<std::uint32_t>{5001}));
+    // An audio session owned by a process that cannot be opened is skipped, never a reason to stop.
+    CHECK(display_roots(q, {800, 1100}, 31) == std::vector<std::uint32_t>{1100});
+    // Thousands of remembered processes must not slow a pass down: this is linear, not quadratic.
+    Processes many = {{1, 0, 1, "c:/windows/explorer.exe"}, {31, 1, 5, "c:/chdss/chdss-audio.exe"}};
+    for (std::uint32_t n = 0; n < 20000; ++n) many.push_back({100 + n, n % 7 ? 100 + n - 1 : 1, 10 + n, n % 2 ? "c:/apps/a.exe" : "c:/apps/b.exe"});
+    Lineage big(many, 31);
+    std::size_t allowed = 0;
+    for (auto& entry : many) if (!big.denied(entry.pid)) ++allowed;
+    CHECK(allowed == many.size() - 1 && big.safe_tree(100));
+  }
+  {
+    auto block = [](std::int64_t first, std::size_t frames) { std::vector<float> v(frames * 2); for (std::size_t i = 0; i < frames; ++i) v[i * 2] = v[i * 2 + 1] = static_cast<float>(first + static_cast<std::int64_t>(i)); return v; };
+    auto values = [](const std::vector<float>& v) { std::vector<std::int64_t> out; for (std::size_t i = 0; i < v.size(); i += 2) out.push_back(static_cast<std::int64_t>(v[i])); return out; };
+    Timeline t;
+    t.push(100, {0.25f, -0.25f, 0.5f, -0.5f}, 110, 0);
+    CHECK((t.take(99, 4) == std::vector<float>{0, 0, 0.25f, -0.25f, 0.5f, -0.5f, 0, 0}));
+    CHECK((t.take(104, 2) == std::vector<float>{0, 0, 0, 0}));
+    // Timestamp jitter of a few samples must not open holes or overlaps: packets continue end to end.
+    Timeline jitter;
+    std::int64_t stamp = 10000, content = 1;
+    for (int n = 0; n < 50; ++n) {
+      jitter.push(stamp + (n % 3 - 1) * 2, block(content, 480), stamp + 960, 9000);
+      stamp += 480; content += 480;
+    }
+    auto run = values(jitter.take(9998, 24000)); // The first (early by two frames) timestamp anchors the run.
+    for (std::size_t i = 0; i < 24000; ++i) CHECK(run[i] == static_cast<std::int64_t>(i) + 1);
+    CHECK(jitter.reanchored() == 0 && jitter.dropped() == 0);
+    // A real pause in the stream stays a pause.
+    Timeline pause;
+    pause.push(1000, block(1, 480), 1500, 0);
+    pause.push(1480 + 4800, block(481, 480), 6800, 0);
+    auto paused = values(pause.take(1000, 5760));
+    CHECK(paused[479] == 480 && paused[480] == 0 && paused[5279] == 0 && paused[5280] == 481);
+    // Timestamps that run behind the output (seen with process loopback on some Windows 10 systems)
+    // used to mark every packet stale: the application went silent for the rest of the share.
+    Timeline late;
+    std::int64_t now = 100000, emitted = now - 5280;
+    late.push(now - 9600, block(1, 480), now, emitted);
+    CHECK(late.reanchored() == 1);
+    std::int64_t heard = 0;
+    for (int n = 1; n < 200; ++n) { // 2 s of real time, timestamps consistently 200 ms late
+      now += 480; emitted += 480;
+      late.push(now - 9600, block(1 + n * 480, 480), now, emitted);
+      for (auto v : values(late.take(emitted - 480, 480))) if (v) ++heard;
+    }
+    CHECK(late.reanchored() == 1);                 // one correction, then steady
+    CHECK(heard > 180 * 480);                      // everything is audible, after the 100 ms lookahead
+    // Timestamps the device itself flags as unreliable are played in arrival order, not discarded.
+    Timeline flagged;
+    now = 50000; emitted = now - 5280; heard = 0;
+    for (int n = 0; n < 100; ++n) {
+      flagged.push(0, block(1 + n * 480, 480), now, emitted, false);
+      now += 480; emitted += 480;
+      for (auto v : values(flagged.take(emitted - 480, 480))) if (v) ++heard;
+    }
+    CHECK(heard > 85 * 480);
+    // A stream whose clock runs fast pulls ahead; it sheds a packet instead of piling up delay.
+    Timeline fast;
+    now = 200000; emitted = now - 5280;
+    for (int n = 0; n < 400; ++n) {
+      fast.push(now - 600, block(1, 485), now, emitted); // 485 frames of audio every 480 frames of time
+      now += 480; emitted += 480;
+      fast.take(emitted - 480, 480);
+    }
+    CHECK(fast.dropped() >= 2 && fast.dropped() <= 8 && fast.reanchored() == 0);
+    // A timestamp base that jumps backwards (a device restart) re-anchors instead of muting.
+    Timeline jump;
+    now = 300000; emitted = now - 5280; heard = 0;
+    for (int n = 0; n < 120; ++n) {
+      jump.push(n < 40 ? now - 700 : now - 700 - 2000000, block(1 + n * 480, 480), now, emitted);
+      now += 480; emitted += 480;
+      for (auto v : values(jump.take(emitted - 480, 480))) if (v) ++heard;
+    }
+    CHECK(jump.reanchored() == 1 && heard > 105 * 480);
+    // A backlog is discarded, never fatal.
+    Timeline flood;
+    for (std::size_t n = 0; n < Timeline::max_packets + 10; ++n) flood.push(static_cast<std::int64_t>(n) * 10, block(1, 10), static_cast<std::int64_t>(n) * 10 + 20, 0);
+  }
   CHECK((mix({{0.75f, -0.75f}, {0.75f, -0.75f}}, 1) == std::vector<float>{1, -1}));
   {
     // Coarse Windows 10 timers (~15.6 ms passes plus snapshot work) must still keep real time.

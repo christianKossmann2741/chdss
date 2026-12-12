@@ -22,6 +22,7 @@ static_assert(sizeof(AUDIOCLIENT_ACTIVATION_PARAMS) == 12, "Windows SDK activati
 #include <atomic>
 #include <csignal>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -29,7 +30,6 @@ static_assert(sizeof(AUDIOCLIENT_ACTIVATION_PARAMS) == 12, "Windows SDK activati
 #include <map>
 #include <memory>
 #include <mutex>
-#include <set>
 #include <sstream>
 #include <thread>
 
@@ -38,6 +38,12 @@ namespace {
 HANDLE stop_event = nullptr;
 std::atomic<bool> shutdown_requested{false};
 void request_stop() { shutdown_requested.store(true); SetEvent(stop_event); }
+// A failure after which this capture can never resume (the shared window is gone). Everything else
+// is worth one more try: CHDSS relaunches the helper instead of ending the broadcast.
+struct Fatal : std::runtime_error {
+  std::string code;
+  Fatal(const char* message, const char* reason) : std::runtime_error(message), code(reason) {}
+};
 void check(HRESULT hr, const char* context) {
   if (FAILED(hr)) {
     char code[32]; std::snprintf(code, sizeof(code), " (HRESULT 0x%08lX)", static_cast<unsigned long>(hr));
@@ -93,33 +99,92 @@ std::uint64_t created(HANDLE h) {
   if (!GetProcessTimes(h, &a, &b, &c, &d)) return 0;
   return (static_cast<std::uint64_t>(a.dwHighDateTime) << 32) | a.dwLowDateTime;
 }
-Processes snapshot() {
-  // Image paths are immutable for a (pid, creation time) identity; cache them so the
-  // per-pass snapshot stays cheap on systems with hundreds of processes.
-  static std::map<std::pair<DWORD, std::uint64_t>, std::string> images;
+// The system process list carries what OpenProcess will not reveal for protected and system
+// processes: every process's creation time, parent and executable name. Layout is the documented
+// prefix of SYSTEM_PROCESS_INFORMATION, stable since Windows Vista.
+struct SystemProcess {
+  ULONG NextEntryOffset, NumberOfThreads;
+  LARGE_INTEGER WorkingSetPrivateSize;
+  ULONG HardFaultCount, NumberOfThreadsHighWatermark;
+  ULONGLONG CycleTime;
+  LARGE_INTEGER CreateTime, UserTime, KernelTime;
+  struct { USHORT Length, MaximumLength; PWSTR Buffer; } ImageName;
+  LONG BasePriority;
+  HANDLE UniqueProcessId, InheritedFromUniqueProcessId;
+};
+static_assert(offsetof(SystemProcess, CreateTime) == 32 && offsetof(SystemProcess, ImageName) == 56 &&
+  offsetof(SystemProcess, UniqueProcessId) == 80, "SYSTEM_PROCESS_INFORMATION x64 layout");
+// Full image paths are immutable for a (pid, creation time) identity; cache them (and the fact that
+// a path cannot be read) so each pass costs one system call plus work for new processes only.
+using ImageCache = std::map<std::pair<DWORD, std::uint64_t>, std::string>;
+void resolve_image(Process& p, const ImageCache& images, ImageCache& seen) {
+  if (!p.created) return;
+  auto key = std::make_pair(static_cast<DWORD>(p.pid), p.created);
+  auto cached = images.find(key);
+  if (cached != images.end()) { p.image = cached->second; seen.emplace(key, p.image); return; }
+  Handle handle(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, p.pid));
+  if (!handle.value) {
+    // Not permitted is permanent for this process; anything else may be a process still starting.
+    if (GetLastError() == ERROR_ACCESS_DENIED) seen.emplace(key, std::string());
+    return;
+  }
+  // The PID may already belong to another process: only accept a path for this exact identity.
+  if (created(handle.value) != p.created) return;
+  wchar_t path[32768]; DWORD len = 32768;
+  if (QueryFullProcessImageNameW(handle.value, 0, path, &len)) p.image = utf8(std::wstring(path, len));
+  if (!p.image.empty()) seen.emplace(key, p.image);
+}
+bool snapshot_system(Processes& out, const ImageCache& images, ImageCache& seen) {
+  using Query = LONG(WINAPI*)(ULONG, PVOID, ULONG, PULONG);
+  static const auto query = reinterpret_cast<Query>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation"));
+  static std::vector<BYTE> buffer(1 << 18);
+  if (!query) return false;
+  LONG status = 0;
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    ULONG needed = 0;
+    status = query(5 /* SystemProcessInformation */, buffer.data(), static_cast<ULONG>(buffer.size()), &needed);
+    if (static_cast<ULONG>(status) != 0xC0000004UL) break; // STATUS_INFO_LENGTH_MISMATCH
+    buffer.resize(std::max<std::size_t>(buffer.size() * 2, static_cast<std::size_t>(needed) + 65536));
+  }
+  if (status < 0) return false;
+  std::size_t offset = 0;
+  for (;;) {
+    if (offset + sizeof(SystemProcess) > buffer.size()) return false;
+    auto entry = reinterpret_cast<const SystemProcess*>(buffer.data() + offset);
+    Process p{static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(entry->UniqueProcessId)),
+      static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(entry->InheritedFromUniqueProcessId)),
+      static_cast<std::uint64_t>(entry->CreateTime.QuadPart), ""};
+    if (entry->ImageName.Buffer && entry->ImageName.Length)
+      p.name = utf8(std::wstring(entry->ImageName.Buffer, entry->ImageName.Length / sizeof(wchar_t)));
+    resolve_image(p, images, seen);
+    out.push_back(std::move(p));
+    if (!entry->NextEntryOffset) break;
+    offset += entry->NextEntryOffset;
+  }
+  return true;
+}
+// Fallback when the system process list is unavailable: ages are only known for processes this user
+// may open, so ancestry through protected processes stays uncertain.
+void snapshot_toolhelp(Processes& out, const ImageCache& images, ImageCache& seen) {
   Handle snap(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
   if (snap.value == INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot enumerate process identities");
   PROCESSENTRY32W entry{}; entry.dwSize = sizeof(entry);
-  Processes out;
-  std::map<std::pair<DWORD, std::uint64_t>, std::string> seen;
   if (!Process32FirstW(snap.value, &entry)) throw std::runtime_error("Cannot read process snapshot");
   do {
     Process p{entry.th32ProcessID, entry.th32ParentProcessID, 0, ""};
+    p.name = utf8(entry.szExeFile);
     Handle handle(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, p.pid));
-    if (handle.value) {
-      p.created = created(handle.value);
-      auto key = std::make_pair(p.pid, p.created);
-      auto cached = images.find(key);
-      if (p.created && cached != images.end()) p.image = cached->second;
-      else {
-        wchar_t path[32768]; DWORD len = 32768;
-        if (QueryFullProcessImageNameW(handle.value, 0, path, &len)) p.image = utf8(std::wstring(path, len));
-      }
-      if (p.created && !p.image.empty()) seen.emplace(key, p.image);
-    }
+    if (handle.value) p.created = created(handle.value);
+    resolve_image(p, images, seen);
     out.push_back(std::move(p));
   } while (Process32NextW(snap.value, &entry));
   if (GetLastError() != ERROR_NO_MORE_FILES) throw std::runtime_error("Process snapshot incomplete");
+}
+Processes snapshot() {
+  static ImageCache images;
+  ImageCache seen;
+  Processes out;
+  if (!snapshot_system(out, images, seen)) { out.clear(); seen.clear(); snapshot_toolhelp(out, images, seen); }
   images = std::move(seen);
   return out;
 }
@@ -133,28 +198,33 @@ DWORD owner_root(const Processes& ps) {
   }
   return application_root(ps, GetCurrentProcessId());
 }
-std::vector<std::uint32_t> active_sessions() {
+// Devices and sessions come and go while they are enumerated (headphones unplugged, an application
+// closing). Whatever cannot be read is skipped. Only a total failure returns false, and the caller
+// then keeps the previous list: a hiccup in session enumeration must never end the share.
+bool active_sessions(std::vector<std::uint32_t>& out) {
   Com<IMMDeviceEnumerator> enumerator;
-  check(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(enumerator.put())), "Enumerate audio endpoints");
+  if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(enumerator.put())))) return false;
   Com<IMMDeviceCollection> devices;
-  check(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, devices.put()), "Enumerate active render endpoints");
-  UINT count = 0; check(devices->GetCount(&count), "Count render endpoints");
+  if (FAILED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, devices.put()))) return false;
+  UINT count = 0;
+  if (FAILED(devices->GetCount(&count))) return false;
   std::vector<std::uint32_t> pids;
   for (UINT i = 0; i < count; ++i) {
-    Com<IMMDevice> device; check(devices->Item(i, device.put()), "Read render endpoint");
+    Com<IMMDevice> device;
+    if (FAILED(devices->Item(i, device.put()))) continue;
     Com<IAudioSessionManager2> manager;
-    check(device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(manager.put())), "Enumerate endpoint sessions");
+    if (FAILED(device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(manager.put())))) continue;
     Com<IAudioSessionEnumerator> sessions;
-    check(manager->GetSessionEnumerator(sessions.put()), "Read audio sessions");
-    int size = 0; check(sessions->GetCount(&size), "Count audio sessions");
+    if (FAILED(manager->GetSessionEnumerator(sessions.put()))) continue;
+    int size = 0;
+    if (FAILED(sessions->GetCount(&size))) continue;
     for (int j = 0; j < size; ++j) {
       Com<IAudioSessionControl> control;
-      check(sessions->GetSession(j, control.put()), "Read audio session");
-      AudioSessionState state;
-      check(control->GetState(&state), "Read audio session state");
-      if (state != AudioSessionStateActive) continue;
+      if (FAILED(sessions->GetSession(j, control.put()))) continue;
+      AudioSessionState state = AudioSessionStateInactive;
+      if (FAILED(control->GetState(&state)) || state != AudioSessionStateActive) continue;
       Com<IAudioSessionControl2> session;
-      check(control->QueryInterface(__uuidof(IAudioSessionControl2), reinterpret_cast<void**>(session.put())), "Resolve session process");
+      if (FAILED(control->QueryInterface(__uuidof(IAudioSessionControl2), reinterpret_cast<void**>(session.put())))) continue;
       DWORD pid = 0;
       auto result = session->GetProcessId(&pid);
       // Multi-process sessions are ambiguous. Fail closed: neither guess nor capture all.
@@ -162,7 +232,8 @@ std::vector<std::uint32_t> active_sessions() {
     }
   }
   std::sort(pids.begin(), pids.end()); pids.erase(std::unique(pids.begin(), pids.end()), pids.end());
-  return pids;
+  out = std::move(pids);
+  return true;
 }
 struct Listing { const Processes* processes; bool first = true; };
 BOOL CALLBACK list_window(HWND hwnd, LPARAM parameter) {
@@ -197,6 +268,11 @@ void require_supported_windows() {
   OSVERSIONINFOW version{}; version.dwOSVersionInfoSize = sizeof(version);
   if (!fn || fn(&version) != 0 || !process_loopback_candidate(version.dwMajorVersion, version.dwBuildNumber))
     throw std::runtime_error("Filtered audio requires updated Windows 10 version 2004 (build 19041) or newer. Install Windows updates, or turn off audio for video-only sharing. Unfiltered audio will not be used.");
+}
+std::uint64_t qpc_100ns() {
+  LARGE_INTEGER time{}, frequency{};
+  QueryPerformanceCounter(&time); QueryPerformanceFrequency(&frequency);
+  return static_cast<std::uint64_t>(static_cast<long double>(time.QuadPart) * 10000000 / frequency.QuadPart);
 }
 class Activation final : public IActivateAudioInterfaceCompletionHandler, public IAgileObject {
   std::atomic<ULONG> references_{1};
@@ -240,13 +316,10 @@ class Capture {
   Com<IAudioCaptureClient> capture_;
   Handle event_{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
   Handle process_;
-public:
-  Process identity;
-  Timeline timeline;
-  explicit Capture(const Process& p) : process_(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, p.pid)), identity(p) {
-    if (!process_.value || created(process_.value) != p.created) throw std::runtime_error("Capture process identity changed");
-    if (!event_.value) throw std::runtime_error("Cannot create audio event");
-    Com<Activation> activation; *activation.put() = new Activation(p.pid);
+  // Activates a process-loopback client and initializes it. Activation problems throw; a refused
+  // Initialize returns its HRESULT so the caller can retry with other parameters on a fresh client.
+  HRESULT open(DWORD pid, REFERENCE_TIME buffer) {
+    Com<Activation> activation; *activation.put() = new Activation(pid);
     Com<IActivateAudioInterfaceAsyncOperation> operation;
     check(ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, __uuidof(IAudioClient), &activation->property, activation.value, operation.put()), "Activate filtered audio. On Windows 10, install available updates; unsupported systems cannot safely capture filtered audio");
     HANDLE waits[] = {stop_event, activation->done.value};
@@ -254,21 +327,38 @@ public:
     if (wait == WAIT_OBJECT_0) throw std::runtime_error("Capture stopped during activation");
     if (wait != WAIT_OBJECT_0 + 1) throw std::runtime_error("Process-loopback activation timed out");
     check(activation->result, "Filtered audio activation failed. On Windows 10, install available updates or use video-only sharing; unfiltered audio will not be used");
-    client_.value = activation->client.value; client_->AddRef();
+    *client_.put() = activation->client.value; client_->AddRef();
     // Request the actual output format. AUTOCONVERTPCM makes Windows resample/remix.
     // Never label an endpoint's native PCM as float/48 kHz.
     WAVEFORMATEX format{};
     format.wFormatTag = WAVE_FORMAT_IEEE_FLOAT; format.nChannels = 2; format.nSamplesPerSec = 48000;
     format.wBitsPerSample = 32; format.nBlockAlign = 8; format.nAvgBytesPerSec = 48000 * 8;
-    check(client_->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, 0, 0, &format, nullptr), "Initialize float32/stereo/48k process loopback");
+    auto result = client_->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, buffer, 0, &format, nullptr);
+    if (FAILED(result)) client_.put(); // A client whose Initialize failed cannot be reused.
+    return result;
+  }
+public:
+  Process identity;
+  Timeline timeline;
+  std::uint64_t opened = 0;
+  explicit Capture(const Process& p) : process_(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, p.pid)), identity(p) {
+    if (!process_.value || created(process_.value) != p.created) throw std::runtime_error("Capture process identity changed");
+    if (!event_.value) throw std::runtime_error("Cannot create audio event");
+    // Half a second of capture buffer rides out a slow pass (activating another application,
+    // enumerating sessions) without losing packets. Some systems only accept the default size.
+    auto result = open(p.pid, 5000000);
+    if (FAILED(result)) result = open(p.pid, 0);
+    check(result, "Initialize float32/stereo/48k process loopback");
     check(client_->SetEventHandle(event_.value), "Set loopback event");
     check(client_->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void**>(capture_.put())), "Get process capture client");
     if (WaitForSingleObject(process_.value, 0) != WAIT_TIMEOUT) throw std::runtime_error("Application exited during activation");
     check(client_->Start(), "Start process-loopback");
+    opened = qpc_100ns();
   }
   ~Capture() { if (client_.value) client_->Stop(); }
   bool alive() const { return WaitForSingleObject(process_.value, 0) == WAIT_TIMEOUT; }
-  void drain(std::uint64_t origin) {
+  // `arrival` and `emitted` are frames on the output clock: now, and the first frame not yet produced.
+  void drain(std::uint64_t origin, std::int64_t arrival, std::int64_t emitted) {
     UINT32 size = 0;
     for (;;) {
       check(capture_->GetNextPacketSize(&size), "Read loopback packet size");
@@ -276,14 +366,14 @@ public:
       BYTE* data = nullptr; DWORD flags = 0; UINT64 position = 0, qpc = 0;
       check(capture_->GetBuffer(&data, &size, &flags, &position, &qpc), "Read loopback packet");
       try {
-        if (!(flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR)) {
-          auto start = static_cast<std::int64_t>(std::llround((static_cast<long double>(qpc) - origin) * 48000 / 10000000));
-          Packet packet{start, std::vector<float>(size * 2, 0)};
-          if (!(flags & AUDCLNT_BUFFERFLAGS_SILENT) && data)
-            std::memcpy(packet.samples.data(), data, packet.samples.size() * sizeof(float));
-          for (auto& sample : packet.samples) if (!std::isfinite(sample)) sample = 0;
-          timeline.push(std::move(packet));
-        }
+        std::vector<float> samples(static_cast<std::size_t>(size) * 2, 0.0f);
+        if (!(flags & AUDCLNT_BUFFERFLAGS_SILENT) && data)
+          std::memcpy(samples.data(), data, samples.size() * sizeof(float));
+        for (auto& sample : samples) if (!std::isfinite(sample)) sample = 0;
+        auto stamp = static_cast<std::int64_t>(std::llround((static_cast<long double>(qpc) - static_cast<long double>(origin)) * 48000 / 10000000));
+        // A flagged or late timestamp no longer discards the audio: the timeline places it by arrival.
+        timeline.push(stamp, std::move(samples), arrival, emitted,
+          !(flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR), (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0);
       } catch (...) { capture_->ReleaseBuffer(size); throw; }
       check(capture_->ReleaseBuffer(size), "Release loopback packet");
     }
@@ -348,15 +438,12 @@ public:
   }
   void push(std::vector<float> block) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (queue_.size() >= 64) throw std::runtime_error("PCM consumer too slow; stopping instead of unbounded buffering");
+    // A consumer that stalls (CHDSS busy for a moment) loses the oldest audio: delay stays bounded
+    // and the share continues, instead of the whole capture ending.
+    if (queue_.size() >= 64) queue_.pop_front();
     queue_.push_back(std::move(block)); SetEvent(ready_.value);
   }
 };
-std::uint64_t qpc_100ns() {
-  LARGE_INTEGER time{}, frequency{};
-  QueryPerformanceCounter(&time); QueryPerformanceFrequency(&frequency);
-  return static_cast<std::uint64_t>(static_cast<long double>(time.QuadPart) * 10000000 / frequency.QuadPart);
-}
 void run_capture(Source source) {
   auto current = snapshot(); ProcessHistory history;
   auto own = owner_root(current);
@@ -365,7 +452,7 @@ void run_capture(Source source) {
   std::uint64_t selected_created = 0;
   HWND window = reinterpret_cast<HWND>(source.window);
   if (source.scope == Scope::application) {
-    if (!IsWindow(window) || !GetWindowThreadProcessId(window, &selected_pid)) throw std::runtime_error("Selected HWND is no longer valid");
+    if (!IsWindow(window) || !GetWindowThreadProcessId(window, &selected_pid)) throw Fatal("Selected HWND is no longer valid", "source-gone");
     selected_root = application_root(ps, selected_pid);
     selected_created = process(ps, selected_pid)->created;
   }
@@ -380,56 +467,99 @@ void run_capture(Source source) {
     << (source.scope == Scope::application ? "application" : "display") << "\"}\n" << std::flush;
   // Timestamp-aligned lookahead; audio more than 120 ms late is skipped, never emitted.
   OutputClock clock(qpc_100ns());
+  auto frames_since = [&](std::uint64_t time) { return static_cast<std::int64_t>((time - clock.origin()) * 48000 / 10000000); };
   std::uint64_t next_sessions = 0;
   std::vector<std::uint32_t> sessions;
-  std::set<std::pair<DWORD, std::uint64_t>> tainted;
+  // Applications that could not be captured, or whose tree turned unsafe, are tried again later
+  // instead of on every pass (an activation blocks the loop) and instead of ending the share.
+  std::map<DWORD, std::uint64_t> retry_at;
+  std::map<DWORD, int> strikes;
+  const bool application = source.scope == Scope::application;
+  // Called while handling a capture error. Each failure in a row doubles the wait (1 s to 32 s), so
+  // an application that cannot be captured costs the others almost nothing.
+  auto failed = [&](DWORD root) {
+    auto count = ++strikes[root];
+    // The single stream of a window share has no other audio to protect: give up after a few tries.
+    if (application && count > 5) throw;
+    retry_at[root] = qpc_100ns() + (10000000ULL << std::min(count - 1, 5));
+  };
   while (!stopping()) {
     // Audio captured before this instant is covered by the exclusion check below.
     auto checked = qpc_100ns();
     current = snapshot(); ps = history.update(current, own);
+    Lineage lineage(ps, own);
     auto now = qpc_100ns();
     std::vector<std::uint32_t> wanted;
-    if (source.scope == Scope::display) {
-      if (now >= next_sessions) { sessions = active_sessions(); next_sessions = now + 2500000; }
-      wanted = display_roots(ps, sessions, GetCurrentProcessId());
-      // display_roots uses helper identity; additional owner root covers dev Electron CHDSS.
-      wanted.erase(std::remove_if(wanted.begin(), wanted.end(), [&](auto pid) { return !safe_tree(ps, pid, own); }), wanted.end());
-      for (auto& stream : streams) if (!safe_tree(ps, stream.first, own)) tainted.insert({stream.first, stream.second->identity.created});
-      wanted.erase(std::remove_if(wanted.begin(), wanted.end(), [&](auto pid) {
-        auto p = process(current, pid);
-        return !verified(p) || tainted.count({pid, p->created});
-      }), wanted.end());
+    if (!application) {
+      // On failure the previous list stays in use.
+      if (now >= next_sessions) { active_sessions(sessions); next_sessions = now + 2500000ULL; }
+      auto eligible = [&](std::uint32_t root) {
+        auto p = lineage.find(root);
+        return verified(p) && p->alive && !lineage.denied(root) && lineage.safe_tree(root);
+      };
+      // An application that is already captured stays captured while it remains eligible, even when
+      // it is silent for a moment: re-activating it on every pause clipped the start of each sound
+      // and stalled the loop for everyone else.
+      std::vector<std::uint32_t> candidates;
+      for (auto& stream : streams) {
+        auto p = lineage.find(stream.first);
+        if (eligible(stream.first)) candidates.push_back(stream.first);
+        else if (p && p->alive) retry_at[stream.first] = now + 50000000ULL; // Its tree turned unsafe: leave it alone for 5 s.
+      }
+      for (auto root : lineage.roots(sessions)) if (eligible(root)) candidates.push_back(root);
+      wanted = lineage.distinct(std::move(candidates));
     } else {
       DWORD pid = 0; GetWindowThreadProcessId(window, &pid);
       auto selected = process(current, selected_pid);
       if (pid != selected_pid || !verified(selected) || selected->created != selected_created)
-        throw std::runtime_error("Selected window application exited or changed identity");
+        throw Fatal("Selected window application exited or changed identity", "source-gone");
       wanted.push_back(selected_root);
     }
     // First remove and destroy queues for roots that became excluded, exited, or changed.
-    // No already-buffered packet from a newly tainted tree is allowed into the mix.
+    // No already-buffered packet from a newly unsafe tree is allowed into the mix.
     for (auto i = streams.begin(); i != streams.end();) {
-      auto p = process(current, i->first);
-      if (!verified(p) || p->created != i->second->identity.created || !i->second->alive() ||
+      auto p = lineage.find(i->first);
+      if (!verified(p) || !p->alive || p->created != i->second->identity.created || !i->second->alive() ||
           std::find(wanted.begin(), wanted.end(), i->first) == wanted.end()) i = streams.erase(i);
       else ++i;
     }
     for (auto pid : wanted) {
       if (streams.count(pid)) continue;
-      auto p = process(current, pid);
-      if (!verified(p)) {
-        if (source.scope == Scope::application) throw std::runtime_error("Selected application root exited");
+      auto p = lineage.find(pid);
+      if (!verified(p) || !p->alive) {
+        if (application) throw Fatal("Selected application root exited", "source-gone");
         continue;
       }
-      streams.emplace(pid, std::make_unique<Capture>(*p));
+      auto wait = retry_at.find(pid);
+      if (wait != retry_at.end()) { if (now < wait->second) continue; retry_at.erase(wait); }
+      try { streams.emplace(pid, std::make_unique<Capture>(*p)); }
+      catch (const std::exception&) {
+        if (stopping()) throw;
+        // One application that cannot be captured right now must not end everyone else's audio.
+        failed(pid);
+      }
     }
-    for (auto& stream : streams) stream.second->drain(clock.origin());
+    now = qpc_100ns();
+    for (auto i = streams.begin(); i != streams.end();) {
+      try {
+        i->second->drain(clock.origin(), frames_since(now), clock.frame());
+        // Ten seconds of healthy capture clears earlier failures.
+        if (now - i->second->opened > 100000000ULL) strikes.erase(i->first);
+        ++i;
+      } catch (const std::exception&) {
+        // A stream that broke (its audio device went away, the audio service restarted) is reopened.
+        auto root = i->first;
+        i = streams.erase(i);
+        failed(root);
+      }
+    }
     now = qpc_100ns();
     // A stalled pass drops stale audio (a short gap) rather than emitting it late or failing.
     clock.resync(now);
-    // Emit every due quantum, but only audio captured before this pass's exclusion check.
+    // Emit every due quantum, but only audio captured before this pass's exclusion check. Packets
+    // are laid end to end within a small tolerance of their timestamps, so hold back that margin.
     constexpr auto block = static_cast<std::size_t>(OutputClock::quantum);
-    while (clock.ready(now, checked)) {
+    while (clock.ready(now, checked - Timeline::settled)) {
       auto start = clock.advance();
       std::vector<std::vector<float>> inputs;
       for (auto& stream : streams) inputs.push_back(stream.second->timeline.take(start, block));
@@ -458,7 +588,11 @@ int main(int argc, char** argv) {
     // A requested shutdown during asynchronous activation is not a capture failure.
     bool requested = shutdown_requested.load(); SetEvent(stop_event);
     if (requested) return 0;
-    std::cerr << "{\"type\":\"error\",\"message\":" << json_string(error.what()) << "}\n" << std::flush;
+    // A code marks a failure that is final; without one CHDSS relaunches the helper.
+    auto fatal = dynamic_cast<const Fatal*>(&error);
+    std::cerr << "{\"type\":\"error\",\"message\":" << json_string(error.what());
+    if (fatal) std::cerr << ",\"code\":" << json_string(fatal->code);
+    std::cerr << "}\n" << std::flush;
     return 1;
   }
 }
