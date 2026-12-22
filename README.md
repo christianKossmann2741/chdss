@@ -1,8 +1,19 @@
 # Christian's Handy Dandy Screen Share
 
-**CHDSS 3.0** is a private screen-and-audio sharing studio for Mac and Windows. Run the self-contained app, choose a screen or window, and invite browser viewers. **LAN is the default. Internet sharing is an explicit option through your own VPS**, with a random session password and no viewer accounts.
+**CHDSS 4.0** is a private screen-and-audio sharing studio for Mac and Windows. Run the self-contained app, choose a screen or window, and invite browser viewers. **LAN is the default. Internet sharing is an explicit option through your own VPS**, with a random session password and no viewer accounts.
 
-## What's new in 3.0
+## What's new in 4.0: faster, lighter, sharper
+
+- **The picture arrives almost at once on a local network.** The studio asks every viewer's browser to show each frame as soon as it is decoded, and sends a full-screen change (a slide, a new window) in a fraction of the time. Nothing has to be installed or set on the viewer's side.
+- **Hardware video encoding.** The studio uses the graphics chip's HEVC or H.264 encoder when there is one, and AV1 or VP9 instead of VP8 otherwise. That is a clearly sharper picture at the same bitrate, for a fraction of the processor time, above all with several viewers. If an encoder produces nothing, or a viewer cannot decode it, CHDSS moves on to the next codec within seconds by itself. If a game keeps the graphics chip too busy to encode in time, the stream is eased to 30 FPS, then to a smaller size, instead of falling behind, and goes back up when there is room again. The Internet relay still receives VP8, which every browser plays and which kept the steadiest frame rate there.
+- **Sound with less delay and fewer gaps.** Audio goes straight to the audio thread, so a busy studio window cannot interrupt it. Its buffer shrinks to a few milliseconds while audio arrives evenly and stretches the sound, instead of cutting out, when the system stalls.
+- **Windows:** the audio helper no longer pauses everybody's sound while another application's stream is opened, holds back 50 ms instead of 100, keeps its rhythm while a game uses every processor core, and turns a mix that is too loud down instead of clipping it.
+- **The studio rests in the background.** Its decorations stand still when another window is in front, and minimised it draws nothing at all.
+- A new **Ultra** preset (1440p / 60 FPS / 20 Mbps) for wired local networks.
+
+`node scripts/bench-latency.js` measures all of this on your own computer.
+
+## Since 3.0
 
 - **A completely redesigned broadcast studio and viewer.** A live HUD replaces the old panels: on-air title and status line, a SOURCE → CAPTURE → AUDIO → ON AIR progress rail, split-flap viewer counter, measured upload bitrate chart against your bitrate cap, a rolling audio waveform, and a ticker tape of real session telemetry. Fonts ship with the app and relay; nothing loads from a third-party CDN.
 - **A rebuilt player.** Video starts automatically; browsers that block sound get muted playback with a clear **Tap to unmute** instead of a blank frame. Controls auto-hide while watching, and so does the cursor. Double-click toggles fullscreen. Adds fit/fill, a stats panel (resolution, frame rate, bitrate, codec, estimated latency, jitter, packet loss, dropped frames), an incoming-audio meter, volume memory, a shortcut sheet, screen wake lock, media-key support and automatic recovery when a LAN connection fails.
@@ -34,7 +45,7 @@
 
 ## Install
 
-Download the portable applications from the [3.0.6 release](https://github.com/christianKossmann2741/chdss/releases/tag/v3.0.6). No source checkout or Node/npm is needed to run either desktop download. `SHA256SUMS` accompanies each release. Native audio isolation is covered by policy and synthetic PCM tests; physical acceptance on every OS build (notably Windows 10) is still recommended before relying on it. See the [macOS](native/macos/README.md) and [Windows](native/windows/README.md) notes.
+Download the portable applications from the [4.0.0 release](https://github.com/christianKossmann2741/chdss/releases/tag/v4.0.0). No source checkout or Node/npm is needed to run either desktop download. `SHA256SUMS` accompanies each release. Native audio isolation is covered by policy and synthetic PCM tests; physical acceptance on every OS build (notably Windows 10) is still recommended before relying on it. See the [macOS](native/macos/README.md) and [Windows](native/windows/README.md) notes.
 
 ### macOS
 
@@ -70,7 +81,7 @@ The installer uses `%LOCALAPPDATA%\CHDSS`, creates `%LOCALAPPDATA%\CHDSS-command
 ## Use
 
 1. Open the portable app on the computer whose screen will be shared.
-2. Start with the **Balanced** preset on the spec card (1080p / 30 FPS / 5 Mbps). Use **Economy (720p / 30 FPS / 2.5 Mbps)** for less stable connections, **Motion** for 60 FPS, or **Detail** for text. Bitrate is a cap, not a measured speed. A new viewer starts at that bitrate and full resolution instead of a blurry picture that sharpens over the first seconds; if their connection cannot carry it, the stream adapts down within about a second.
+2. Start with the **Balanced** preset on the spec card (1080p / 30 FPS / 5 Mbps). Use **Economy (720p / 30 FPS / 2.5 Mbps)** for less stable connections, **Motion** for 60 FPS, **Detail** for text, or **Ultra (1440p / 60 FPS / 20 Mbps)** on a fast local network with a computer that encodes video in hardware. Bitrate is a cap, not a measured speed. A new viewer starts at that bitrate and full resolution instead of a blurry picture that sharpens over the first seconds; if their connection cannot carry it, the stream adapts down within about a second.
 3. Select the screen or window in CHDSS.
 4. Click **Start broadcast**. The progress rail lights up as capture and audio come online.
 5. Play a sound in the shared application and confirm the audio waveform moves. If native filtering cannot start, CHDSS refuses to silently downgrade or capture the full system mix. Uncheck **Include filtered audio** only when you intentionally want video only. A live track alone is not proof that audible samples are reaching viewers.
@@ -101,7 +112,7 @@ In CHDSS, choose **Share access → Internet**, enter your HTTPS server origin a
 
 ## Audio reliability
 
-CHDSS captures stereo 48 kHz audio through native application filters, feeds it into a bounded AudioWorklet queue, and publishes the resulting media track alongside video. That queue keeps a cushion of 50 to 150 ms that follows how evenly the operating system delivers audio (macOS hands it over in bursts), so playback does not run dry between deliveries. It does not capture a microphone or apply microphone-oriented echo cancellation/noise suppression/automatic gain. Opus stereo uses forward-error correction and high network priority. The UI shows the chosen audio scope and a live level meter. Native audio and Electron video are separately captured, so the shared WebRTC connection does not by itself guarantee perfect A/V alignment.
+CHDSS captures stereo 48 kHz audio through native application filters, feeds it into a bounded AudioWorklet queue, and publishes the resulting media track alongside video. The delay of that queue follows how evenly the operating system delivers audio: 10 to 30 ms when it arrives like clockwork, and as much as recent stalls called for (never more than 300 ms) when it does not; macOS regularly holds audio back for 50 to 200 ms and then hands it over at once. The queue changes its delay by repeating or leaving out a few milliseconds where the waveform matches itself, which is not heard as a gap or a click. It does not capture a microphone or apply microphone-oriented echo cancellation/noise suppression/automatic gain. Opus stereo uses forward-error correction and high network priority. The UI shows the chosen audio scope and a live level meter. Native audio and Electron video are separately captured, so the shared WebRTC connection does not by itself guarantee perfect A/V alignment.
 
 No application can guarantee perfect audio over arbitrary Wi-Fi, drivers, browser versions, or hardware. CHDSS instead fails visibly when no audio track exists and exposes enough diagnostics to catch the common failure before sharing the link. For lowest delay and cleanest audio, use Ethernet or 5/6 GHz Wi-Fi and avoid saturating the LAN.
 
@@ -180,12 +191,14 @@ npm run dist:server
 npm run preview
 ```
 
+`node scripts/bench-latency.js` runs the real studio and viewer pages with a synthetic, time-stamped screen and sound and prints how old both are when the viewer receives them, what encodes the video, and the processor time used. `--compare <folder>` runs another checkout alternately, for a fair before-and-after comparison.
+
 `npm run preview` serves the studio with a mocked desktop bridge (synthetic screen and tone) next to a real LAN viewer at `http://127.0.0.1:41792/host.html` and `http://127.0.0.1:41792/#preview-viewer`, for iterating on the interface in any browser.
 
 Interface fonts (IBM Plex Mono, Inter Tight, Instrument Serif; SIL Open Font License) are copied from npm into `public/vendor/fonts` by `npm run build:web`, with their licenses.
 
 
-The test suite covers pairing-role isolation, malformed inputs, relay password revocation, least-privilege tokens, rate limits, native-helper lifecycle and relaunch, bounded PCM buffering, network-adapter inventory, UI controls, and packaging. `node scripts/smoke-filtered.js` verifies synthetic PCM through the real AudioWorklet and decoded LAN audio, including start-bitrate and stereo negotiation, self-healing audio status, mute, stop/re-share, denial, and fatal-filter cleanup. `npx playwright install chromium && npm run smoke` adds a real Docker LiveKit SFU. Synthetic transport verification does **not** establish native OS audio isolation or public-VPS firewall reachability. `node scripts/verify-mac.js` launches the built Mac bundle and tests native screen capture when permissions permit. CI compiles the native helpers and runs native policy/PCM tests before release packaging.
+The test suite covers pairing-role isolation, malformed inputs, relay password revocation, least-privilege tokens, rate limits, native-helper lifecycle and relaunch, bounded PCM buffering, network-adapter inventory, UI controls, and packaging. `node scripts/smoke-filtered.js` verifies synthetic PCM through the real AudioWorklet and decoded LAN audio, including start-bitrate and stereo negotiation, self-healing audio status, mute, stop/re-share, denial, and fatal-filter cleanup. On Windows, `native/bin/win32-x64/loop-tests.exe` runs the audio helper's real capture loop against simulated audio devices. `npx playwright install chromium && npm run smoke` adds a real Docker LiveKit SFU. Synthetic transport verification does **not** establish native OS audio isolation or public-VPS firewall reachability. `node scripts/verify-mac.js` launches the built Mac bundle and tests native screen capture when permissions permit. CI compiles the native helpers and runs native policy/PCM tests before release packaging.
 
 ## License
 
