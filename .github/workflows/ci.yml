@@ -28,6 +28,9 @@ jobs:
       - name: Verify Windows native policy
         if: runner.os == 'Windows'
         run: native/bin/win32-x64/policy-tests.exe
+      - name: Run the Windows capture loop against simulated audio devices
+        if: runner.os == 'Windows'
+        run: native/bin/win32-x64/loop-tests.exe
       - name: Verify Mac native policy and PCM conversion
         if: runner.os == 'macOS'
         run: bash native/macos/test.sh

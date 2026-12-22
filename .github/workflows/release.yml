@@ -23,6 +23,7 @@ jobs:
       - run: npm run check
       - run: node scripts/build-native.js
       - run: native/bin/win32-x64/policy-tests.exe
+      - run: native/bin/win32-x64/loop-tests.exe
       - run: npm run dist:win
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'

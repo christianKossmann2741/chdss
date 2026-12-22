@@ -2,7 +2,8 @@
 #include <iostream>
 #include <stdexcept>
 using namespace chdss;
-static_assert(OutputClock::default_delay <= 1000000, "lookahead is audible latency; keep it at or under 100 ms");
+static_assert(OutputClock::default_delay <= 500000, "lookahead is audible latency; keep it at or under 50 ms");
+static_assert(Timeline::settled + OutputClock::check_interval + 100000 <= OutputClock::default_delay, "an exclusion check must vouch for audio before it is due");
 static_assert(Timeline::settled == 200000 && Timeline::settled < OutputClock::default_delay, "the placement margin must fit inside the lookahead");
 #define CHECK(x) do { if (!(x)) throw std::runtime_error(#x); } while (0)
 int main() { try {
@@ -176,7 +177,72 @@ int main() { try {
     Timeline flood;
     for (std::size_t n = 0; n < Timeline::max_packets + 10; ++n) flood.push(static_cast<std::int64_t>(n) * 10, block(1, 10), static_cast<std::int64_t>(n) * 10 + 20, 0);
   }
-  CHECK((mix({{0.75f, -0.75f}, {0.75f, -0.75f}}, 1) == std::vector<float>{1, -1}));
+  {
+    // An application alone passes through untouched; so do several that fit together.
+    Limiter limiter;
+    CHECK((mix({{0.75f, -0.75f}}, 1, limiter) == std::vector<float>{0.75f, -0.75f}));
+    CHECK((mix({{0.25f, -0.5f}, {0.5f, -0.25f}}, 1, limiter) == std::vector<float>{0.75f, -0.75f}));
+    CHECK(limiter.gain() == 1.0f);
+    // Two loud applications: the mix is turned down, not cut off, and never exceeds full scale.
+    auto tone = [](std::int64_t start) { std::vector<float> v(960); for (int i = 0; i < 480; ++i) v[i * 2] = v[i * 2 + 1] = 0.9f * std::sin(static_cast<float>(start + i) * 0.05f); return v; };
+    int cut = 0;
+    float largest = 0, step = 0, last = 0;
+    for (int n = 0; n < 100; ++n) {
+      auto out = mix({tone(n * 480), tone(n * 480)}, 480, limiter);
+      for (int i = 0; i < 480; ++i) {
+        auto sample = out[i * 2];
+        if (n && std::fabs(sample) >= 0.99999f && std::fabs(last) >= 0.99999f) ++cut; // flat tops
+        largest = std::max(largest, std::fabs(sample)); step = std::max(step, std::fabs(sample - last)); last = sample;
+      }
+    }
+    CHECK(largest <= 1.0f && largest > 0.95f);
+    CHECK(cut == 0);
+    CHECK(step < 0.1f);                                    // a 0.05 rad tone at 1.8 moves at most 0.09
+    CHECK(limiter.gain() < 0.6f && limiter.gain() > 0.5f); // 1 / 1.8
+    // Once it is quiet again the level returns smoothly, within about a second.
+    float previous = limiter.gain();
+    for (int n = 0; n < 120; ++n) { mix({std::vector<float>(960, 0.1f)}, 480, limiter); CHECK(limiter.gain() >= previous && limiter.gain() - previous < 0.05f); previous = limiter.gain(); }
+    CHECK(limiter.gain() == 1.0f);
+    bool refused = false; try { mix({{1.0f}}, 1, limiter); } catch (const std::exception&) { refused = true; }
+    CHECK(refused);
+  }
+  {
+    // The process list is only examined again when it differs from the last one.
+    auto signature = [](const Processes& from) { ProcessSignature made; for (auto& entry : from) made.add(entry.pid, entry.parent, entry.created); return made; };
+    Processes list = {{4, 0, 1, ""}, {100, 4, 10, "c:/a.exe"}, {200, 100, 20, "c:/b.exe"}};
+    auto base = signature(list);
+    CHECK(signature(list) == base);
+    auto started = list; started.push_back({300, 100, 30, "c:/discord.exe"}); CHECK(signature(started) != base);
+    auto ended = list; ended.pop_back(); CHECK(signature(ended) != base);
+    auto recycled = list; recycled[2].created = 21; CHECK(signature(recycled) != base); // same PID, another process
+    auto adopted = list; adopted[2].parent = 4; CHECK(signature(adopted) != base);
+    CHECK(ProcessSignature() != base);
+  }
+  {
+    // The loop as it runs with a precise timer: a pass every 5 to 7 ms, a process check when 15 ms
+    // have gone by, and now and then a pass that takes 12 ms. Output must keep up and stay steady.
+    const std::uint64_t origin = 7000000000;
+    OutputClock clock(origin);
+    std::uint64_t now = origin, checked = 0, last_block = 0, longest = 0; int resyncs = 0, checks = 0;
+    for (int i = 0; i < 20000; ++i) {
+      auto pass = now;
+      if (!checked || pass - checked >= OutputClock::check_interval) { checked = pass; now += 20000; ++checks; }
+      if (i % 97 == 0) now += 120000;
+      if (clock.resync(now)) ++resyncs;
+      while (clock.ready(now, checked - Timeline::settled)) {
+        auto start = clock.advance();
+        CHECK(origin + static_cast<std::uint64_t>(start + OutputClock::quantum) * 10000000 / 48000 + Timeline::settled <= checked);
+        if (last_block) longest = std::max(longest, now - last_block);
+        last_block = now;
+      }
+      now += 50000 + static_cast<std::uint64_t>(i % 3) * 10000;
+    }
+    CHECK(resyncs == 0);
+    CHECK(longest < 350000);                    // never more than 35 ms between two deliveries
+    CHECK(checks < 20000 / 2);                  // and far fewer process checks than passes
+    auto lag = static_cast<std::int64_t>(now - origin - OutputClock::default_delay) * 48000 / 10000000 - clock.frame();
+    CHECK(lag >= 0 && lag < 48000 / 40);
+  }
   {
     // Coarse Windows 10 timers (~15.6 ms passes plus snapshot work) must still keep real time.
     // Previously only one 10 ms quantum left per pass, so output fell behind and capture stopped.
@@ -206,7 +272,7 @@ int main() { try {
     CHECK(!clock.resync(now));
     int burst = 0;
     while (clock.ready(now, checked)) { clock.advance(); ++burst; }
-    CHECK(burst >= 1 && burst <= 13); // catch-up bursts stay within ~120 ms
+    CHECK(burst >= 1 && burst <= 13); // catch-up bursts stay small
     CHECK(clock.frame() > before);
     auto lag = static_cast<std::int64_t>(now - origin - delay) * 48000 / 10000000 - clock.frame();
     CHECK(lag >= 0 && lag < 48000 / 4);

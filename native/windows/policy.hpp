@@ -190,6 +190,19 @@ inline bool safe_tree(const Processes& ps, std::uint32_t root, std::uint32_t own
 inline std::vector<std::uint32_t> display_roots(const Processes& ps, const std::vector<std::uint32_t>& active, std::uint32_t own_pid) {
   return Lineage(ps, application_root(ps, own_pid)).roots(active);
 }
+// Tells whether the process list changed since it was last examined. A (pid, creation time, parent)
+// triple identifies a process for as long as it lives, and every rule above depends on nothing else,
+// so an unchanged list needs no new examination: that is almost every pass.
+class ProcessSignature {
+  std::uint64_t hash_ = 1469598103934665603ULL, count_ = 0;
+  void mix(std::uint64_t value) { for (int i = 0; i < 8; ++i) { hash_ ^= (value >> (i * 8)) & 255; hash_ *= 1099511628211ULL; } }
+public:
+  void add(std::uint32_t pid, std::uint32_t parent, std::uint64_t created) {
+    mix((static_cast<std::uint64_t>(pid) << 32) | parent); mix(created); ++count_;
+  }
+  bool operator==(const ProcessSignature& other) const { return hash_ == other.hash_ && count_ == other.count_; }
+  bool operator!=(const ProcessSignature& other) const { return !(*this == other); }
+};
 // Remembers processes after they exit, so the children of an excluded application stay excluded when
 // their parent is gone or its PID has been reused.
 class ProcessHistory {
@@ -305,9 +318,8 @@ public:
 };
 // Paces 10 ms output quanta against the capture clock (QPC, 100 ns ticks).
 // Rule 1: never emit audio captured after the most recent exclusion check (`checked`).
-// Rule 2: a slow loop pass (coarse ~15.6 ms Windows timers, process snapshots, session
-// enumeration, activating a new application) catches up; beyond `max_lag` the stale
-// audio is skipped instead of being emitted late or ending the share.
+// Rule 2: a slow loop pass (coarse ~15.6 ms Windows timers, process snapshots) catches up;
+// beyond `max_lag` the stale audio is skipped instead of being emitted late or ending the share.
 class OutputClock {
   std::uint64_t origin_, delay_, max_lag_;
   std::int64_t frame_ = 0;
@@ -315,10 +327,14 @@ class OutputClock {
   static std::int64_t frames(std::uint64_t ticks) { return static_cast<std::int64_t>(ticks * 48000 / 10000000); }
 public:
   static constexpr std::int64_t quantum = 480;
-  // 100 ms lookahead covers WASAPI packet delivery (~10 ms) plus a coarse-timer pass with wide
-  // margin. Exclusion safety comes from `checked`, not from this delay. Lag beyond 120 ms is
-  // skipped so catch-up bursts stay small and cannot pile latency into the playback buffer.
-  static constexpr std::uint64_t default_delay = 1000000, default_max_lag = 1200000;
+  // The lookahead covers WASAPI packet delivery (~10 ms) and the wait for an exclusion check that
+  // vouches for the audio: `Timeline::settled` (20 ms) plus one check interval plus one pass. It was
+  // 100 ms while opening a stream or scanning audio sessions still held up the loop. Exclusion
+  // safety comes from `checked`, not from this delay. Lag beyond 100 ms is skipped so catch-up
+  // bursts stay small and cannot pile latency into the playback buffer.
+  static constexpr std::uint64_t default_delay = 500000, default_max_lag = 1000000;
+  // How often the process list is checked: every 15 ms, on the first pass that finds it due.
+  static constexpr std::uint64_t check_interval = 150000;
   explicit OutputClock(std::uint64_t origin, std::uint64_t delay = default_delay, std::uint64_t max_lag = default_max_lag) : origin_(origin), delay_(delay), max_lag_(max_lag) {}
   std::uint64_t origin() const { return origin_; }
   std::int64_t frame() const { return frame_; }
@@ -358,13 +374,43 @@ inline std::string not_captured(const Lineage& lineage, std::uint32_t pid, const
   for (auto other : captured) if (lineage.descendant(root, other)) return {};
   return "waiting to be captured";
 }
-inline std::vector<float> mix(const std::vector<std::vector<float>>& inputs, std::size_t frames) {
+// Several loud applications together exceed full scale. Cutting the peaks off is heard as crackling;
+// this turns the sum down for as long as it is too loud, as Windows does for its own mix. A whole
+// block is known before any of it is played, so the level is down before the peak arrives, except
+// for a peak in the first millisecond, which is still cut.
+class Limiter {
+  float gain_ = 1.0f;
+  static constexpr std::size_t ramp = 48;
+public:
+  float gain() const { return gain_; }
+  void apply(std::vector<float>& block) {
+    float peak = 0;
+    for (auto sample : block) peak = std::max(peak, std::fabs(sample));
+    auto frames = block.size() / 2;
+    auto wanted = peak > 1.0f ? 1.0f / peak : 1.0f;
+    auto from = gain_;
+    // Down at once, up again over about half a second, so the level does not flutter.
+    auto to = wanted < from ? wanted : std::min(wanted, from + (1.0f - from) * 0.06f + 0.0005f);
+    if (from == 1.0f && to == 1.0f) return;
+    auto length = to < from ? std::min(ramp, frames) : frames;
+    for (std::size_t frame = 0; frame < frames; ++frame) {
+      auto part = frame < length ? static_cast<float>(frame + 1) / static_cast<float>(length) : 1.0f;
+      auto gain = from + (to - from) * part;
+      for (std::size_t channel = 0; channel < 2; ++channel) {
+        auto& sample = block[frame * 2 + channel];
+        sample = std::max(-1.0f, std::min(1.0f, sample * gain));
+      }
+    }
+    gain_ = to;
+  }
+};
+inline std::vector<float> mix(const std::vector<std::vector<float>>& inputs, std::size_t frames, Limiter& limiter) {
   std::vector<float> out(frames * 2, 0.0f);
   for (auto& input : inputs) {
     if (input.size() != out.size()) throw std::runtime_error("Invalid stereo block");
     for (std::size_t i = 0; i < out.size(); ++i) out[i] += input[i];
   }
-  for (auto& sample : out) sample = std::max(-1.0f, std::min(1.0f, sample));
+  limiter.apply(out);
   return out;
 }
 }
