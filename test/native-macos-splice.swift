@@ -33,6 +33,12 @@ final class Recorder {
 struct SpliceTests {
     static func main() throws {
         let settle = StreamSplice.settleFrames
+        do { // The backlog a new stream starts with is dropped; an ordinary stall is not.
+            assert(StaleAudio.isStale(end: 100, now: 103) && StaleAudio.isStale(end: 100, now: 100.6))
+            assert(!StaleAudio.isStale(end: 100, now: 100.35) && !StaleAudio.isStale(end: 100, now: 100.02))
+            assert(!StaleAudio.isStale(end: 100, now: 99.9), "A clock that disagrees slightly is not a reason to drop audio")
+            print("PASS audio nobody can use any more is dropped")
+        }
         do { // A cold stream is audible at once; unknown streams never are.
             let r = Recorder(), a = UUID()
             try r.splice.submit(a, start: 0, data: pcm(0..<960))

@@ -29,6 +29,10 @@ final class AudioSink: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
         let time = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        // A stream that has just started first hands over up to three seconds of older audio, all at
+        // once. Nobody can use it any more: listeners would hear a scrap of the past, then a jump.
+        if time.isNumeric, StaleAudio.isStale(end: time.seconds + Double(pcm.count / 8) / 48000,
+                                              now: CMClockGetTime(CMClockGetHostTimeClock()).seconds) { return }
         let start = time.isNumeric ? Int64((time.seconds * 48000).rounded()) : (next ?? 0)
         next = start + Int64(pcm.count / 8)
         do { try splice.submit(token, start: start, data: pcm) }

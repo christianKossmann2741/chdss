@@ -1,5 +1,12 @@
 import Foundation
 
+/// Audio that is too old to be worth sending. The studio never plays with more than 300 ms of delay,
+/// and capture stalls of up to about that length are ordinary: what they hold back still counts.
+enum StaleAudio {
+    static let limit = 0.5
+    static func isStale(end: Double, now: Double) -> Bool { now - end > limit }
+}
+
 /// Routes PCM from capture streams to the output pipe.
 ///
 /// One stream is live. A replacement (built from a newer application snapshot) can warm up beside it
