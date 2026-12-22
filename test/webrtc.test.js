@@ -77,3 +77,23 @@ test('Opus stereo is requested once, merged into existing parameters', () => {
   const videoOnly = { type: 'answer', sdp: 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 VP8/90000\r\n' };
   assert.equal(preferOpusStereo(videoOnly), videoOnly);
 });
+
+test('codec order is a wish: a browser that refuses it negotiates its own', async () => {
+  const { preferCodecs } = await import('../public/webrtc.js');
+  const seen = [];
+  assert.equal(preferCodecs({ setCodecPreferences: list => seen.push(list) }, ['a']), true);
+  assert.deepEqual(seen, [['a']]);
+  assert.equal(preferCodecs({ setCodecPreferences() { throw new Error('InvalidModificationError'); } }, ['a']), false);
+  assert.equal(preferCodecs({}, ['a']), false);
+  assert.equal(preferCodecs({ setCodecPreferences() { assert.fail('nothing to prefer'); } }, []), false);
+});
+
+test('the trials that reach Chromium are complete and well formed', async () => {
+  const { fieldTrials, WEBRTC_TRIALS } = await import('../src/webrtc-trials.js');
+  assert.match(fieldTrials(), /^([\w-]+\/[\w:.,-]+\/)+$/);
+  assert.equal(WEBRTC_TRIALS['WebRTC-ForceSendPlayoutDelay'], 'min_ms:0,max_ms:0');
+  const { readFile } = await import('node:fs/promises');
+  const main = await readFile(new URL('../src/main.js', import.meta.url), 'utf8');
+  assert.ok(main.indexOf("appendSwitch('force-fieldtrials', fieldTrials())") > 0);
+  assert.ok(main.indexOf("appendSwitch('force-fieldtrials'") < main.indexOf('app.whenReady()'), 'set before Chromium starts');
+});

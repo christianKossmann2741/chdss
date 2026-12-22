@@ -3,6 +3,7 @@ import { audioConstraints } from './webrtc.js';
 export const presets = Object.freeze({
   balanced: { height: 1080, fps: 30, bitrate: 5_000_000, hint: 'motion' },
   motion: { height: 1080, fps: 60, bitrate: 8_000_000, hint: 'motion' },
+  ultra: { height: 1440, fps: 60, bitrate: 20_000_000, hint: 'motion' },
   detail: { height: 1440, fps: 30, bitrate: 8_000_000, hint: 'detail' },
   economy: { height: 720, fps: 30, bitrate: 2_500_000, hint: 'motion' }
 });

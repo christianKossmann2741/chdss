@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, powerMonitor, powerSaveBlocker, screen, session, shell, systemPreferences } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, MessageChannelMain, powerMonitor, powerSaveBlocker, screen, session, shell, systemPreferences } from 'electron';
 import { desktopCapturer } from 'electron';
 import { randomBytes } from 'node:crypto';
 import { cpus, freemem, networkInterfaces, release, totalmem, version as osVersion } from 'node:os';
@@ -8,7 +8,10 @@ import { normalizePort } from './config.js';
 import { viewerAddresses } from './network-addresses.js';
 import { RelaySession } from './relay-client.js';
 import { NativeAudioCapture, audioHelperPath } from './native-audio.js';
+import { AudioChannel } from './audio-channel.js';
 import { createLog, createSessionLog } from './log.js';
+import { fieldTrials } from './webrtc-trials.js';
+import { prioritize } from './priority.js';
 import { createFlowMeter, diagnosticsEnabled, maskAddress, sessionLogDirectories, shortId } from './diagnostics.js';
 
 // A local diagnostics file only: nothing is uploaded. It answers "why did sharing stop?" after the fact.
@@ -18,6 +21,10 @@ const diagnostics = diagnosticsEnabled();
 const sessionLog = diagnostics ? createSessionLog(() => sessionLogDirectories({ appLogs: app.getPath('logs') })) : null;
 const log = sessionLog ? sessionLog.log : createLog(() => app.getPath('logs'));
 const trace = sessionLog ? sessionLog.log : () => {};
+// Read by Chromium when it starts, so these must be set before the application is ready.
+app.commandLine.appendSwitch('force-fieldtrials', fieldTrials());
+// The studio encodes for every viewer. It must not lose priority because a game covers its window.
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
 let share;
 let mainWindow;
 let selectedSourceId;
@@ -29,22 +36,33 @@ let closing = false;
 const remoteSession = new RelaySession();
 // Only the Windows helper reports its own steps; the macOS helper takes no such argument.
 const nativeAudio = new NativeAudioCapture({ helperPath: audioHelperPath({ packaged: app.isPackaged, resourcesPath: process.resourcesPath }), helperArguments: diagnostics && process.platform === 'win32' ? ['--diagnostics'] : [] });
-let audioInFlight = 0;
 let audioCaptureId;
+let audioChannel;
 const audioFlow = createFlowMeter();
 let audioFlowTimer;
-const sendAudio = (channel, packet) => {
+const sendStudio = (channel, packet) => {
   if (mainWindow && !mainWindow.webContents.isDestroyed() && trustedFrame(mainWindow.webContents.mainFrame)) mainWindow.webContents.send(channel, packet);
 };
 nativeAudio.on('data', packet => {
   if (packet.captureId !== audioCaptureId) return;
   if (diagnostics) audioFlow.packet(packet.samples);
-  if (audioInFlight >= 8) { if (diagnostics) audioFlow.held(); return; }
-  audioInFlight++;
-  sendAudio('chdss:audio-data', packet);
+  if (!audioChannel?.send(packet.samples) && diagnostics) audioFlow.held();
 });
-nativeAudio.on('failure', packet => { log(`audio failed: ${packet.message}${packet.code ? ` [${packet.code}]` : ''}`); sendAudio('chdss:audio-failure', packet); });
-nativeAudio.on('status', packet => { log(`audio ${packet.state}${packet.message ? `: ${packet.message}` : ''}`); sendAudio('chdss:audio-status', packet); });
+nativeAudio.on('failure', packet => { log(`audio failed: ${packet.message}${packet.code ? ` [${packet.code}]` : ''}`); sendStudio('chdss:audio-failure', packet); });
+nativeAudio.on('status', packet => { log(`audio ${packet.state}${packet.message ? `: ${packet.message}` : ''}`); sendStudio('chdss:audio-status', packet); });
+/** Opens the port that takes this capture's audio directly to the studio's audio thread. */
+function openAudioChannel(captureId) {
+  closeAudioChannel();
+  const { port1, port2 } = new MessageChannelMain();
+  audioCaptureId = captureId;
+  audioChannel = new AudioChannel(port1);
+  mainWindow.webContents.postMessage('chdss:audio-port', { captureId }, [port2]);
+}
+function closeAudioChannel() {
+  audioCaptureId = undefined;
+  audioChannel?.close();
+  audioChannel = undefined;
+}
 nativeAudio.on('trace', packet => trace(`audio ${packet.message}`));
 /** Diagnostics build: every five seconds of a capture, what the helper delivered. */
 function watchAudioFlow(active) {
@@ -98,6 +116,8 @@ function setSharing(active) {
   sharing = active === true;
   if (sharing && sleepBlocker === undefined) sleepBlocker = powerSaveBlocker.start('prevent-display-sleep');
   if (!sharing && sleepBlocker !== undefined) { powerSaveBlocker.stop(sleepBlocker); sleepBlocker = undefined; }
+  const raised = prioritize(app.getAppMetrics(), sharing);
+  if (raised) trace(`${raised} processes set to ${sharing ? 'above normal' : 'normal'} priority`);
 }
 
 async function requestQuit() {
@@ -172,25 +192,21 @@ async function createWindow() {
     };
   });
   handle('chdss:copy', text => clipboard.writeText(String(text).slice(0, 8192)));
-  const openPermissions = () => shell.openExternal(process.platform === 'darwin' ? 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture' : 'ms-settings:privacy-broadfilesystemaccess');
+  const openPermissions = () => shell.openExternal(process.platform === 'darwin' ? 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture' : 'ms-settings:privacy-graphicscaptureprogrammatic');
   handle('chdss:permissions', openPermissions);
   handle('chdss:sharing', setSharing);
   handle('chdss:audio-start', async sourceId => {
     if (sourceId !== captureSourceId) throw new Error('Audio source does not match the captured video.');
     try {
       const ready = await nativeAudio.start(sourceId);
-      audioCaptureId = ready.captureId;
-      audioInFlight = 0;
+      openAudioChannel(ready.captureId);
       log(`audio ready: ${ready.scope}`);
       watchAudioFlow(true);
       return ready;
     } catch (error) { log(`audio could not start: ${error.message}`); throw error; }
   });
   handle('chdss:log', message => log(`studio: ${String(message)}`));
-  handle('chdss:audio-stop', async () => { captureSourceId = undefined; audioCaptureId = undefined; audioInFlight = 0; watchAudioFlow(false); await nativeAudio.stop(); });
-  ipcMain.on('chdss:audio-ack', (event, captureId) => {
-    if (event.sender === mainWindow?.webContents && event.senderFrame === mainWindow.webContents.mainFrame && trustedFrame(event.senderFrame) && captureId === audioCaptureId) audioInFlight = Math.max(0, audioInFlight - 1);
-  });
+  handle('chdss:audio-stop', async () => { captureSourceId = undefined; closeAudioChannel(); watchAudioFlow(false); await nativeAudio.stop(); });
   handle('chdss:relay-create', async (url, key) => {
     let host = 'an invalid address';
     try { host = new URL(url).host; } catch { /* Validated again by the session itself. */ }
@@ -231,8 +247,8 @@ async function createWindow() {
   mainWindow.webContents.on('will-navigate', event => event.preventDefault());
   mainWindow.webContents.on('will-frame-navigate', event => event.preventDefault());
   mainWindow.webContents.on('will-redirect', event => event.preventDefault());
-  mainWindow.webContents.on('render-process-gone', (_event, details) => { log(`studio window process gone: ${details?.reason ?? 'unknown'}${details?.exitCode === undefined ? '' : ` (exit code ${details.exitCode})`}`); setSharing(false); watchAudioFlow(false); void nativeAudio.stop(); remoteSession.end().catch(() => {}); });
-  mainWindow.webContents.on('did-start-navigation', () => { captureSourceId = undefined; watchAudioFlow(false); void nativeAudio.stop(); });
+  mainWindow.webContents.on('render-process-gone', (_event, details) => { log(`studio window process gone: ${details?.reason ?? 'unknown'}${details?.exitCode === undefined ? '' : ` (exit code ${details.exitCode})`}`); setSharing(false); watchAudioFlow(false); closeAudioChannel(); void nativeAudio.stop(); remoteSession.end().catch(() => {}); });
+  mainWindow.webContents.on('did-start-navigation', () => { captureSourceId = undefined; watchAudioFlow(false); closeAudioChannel(); void nativeAudio.stop(); });
   mainWindow.on('unresponsive', () => log('studio window stopped responding'));
   mainWindow.on('responsive', () => log('studio window is responding again'));
   if (diagnostics) {
@@ -253,7 +269,10 @@ async function createWindow() {
   }
   mainWindow.on('close', event => { if (!quitting) { event.preventDefault(); void requestQuit(); } });
   mainWindow.once('ready-to-show', () => mainWindow.show());
-  const command = name => mainWindow.webContents.send('chdss:command', name);
+  const command = name => { if (!mainWindow.isDestroyed()) mainWindow.webContents.send('chdss:command', name); };
+  // The page cannot tell by itself: it is kept from being throttled in the background.
+  const windowState = () => { if (!mainWindow.isDestroyed()) command(`window-${mainWindow.isMinimized() || !mainWindow.isVisible() ? 'hidden' : mainWindow.isFocused() ? 'active' : 'inactive'}`); };
+  for (const event of ['minimize', 'restore', 'hide', 'show', 'focus', 'blur']) mainWindow.on(event, windowState);
   Menu.setApplicationMenu(Menu.buildFromTemplate([
     ...(process.platform === 'darwin' ? [{ role: 'appMenu' }] : []),
     { label: 'Stream', submenu: [

@@ -1,8 +1,8 @@
 import http from 'node:http';
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { dirname, extname, join, normalize } from 'node:path';
-import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
 
 const publicDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'public');
@@ -19,6 +19,20 @@ function staticPath(pathname) {
   const clean = normalize(requested);
   if (clean.startsWith('..') || clean.includes('\0')) return null;
   return join(publicDir, clean);
+}
+
+const files = new Map();
+/** A static file from memory, read again only when it changed on disk. */
+async function load(path) {
+  const found = await stat(path);
+  if (!found.isFile()) throw Object.assign(new Error('Not a file'), { code: 'ENOENT' });
+  const { mtimeMs, size } = found;
+  const known = files.get(path);
+  if (known && known.mtimeMs === mtimeMs && known.size === size) return known;
+  const body = await readFile(path);
+  const file = { body, mtimeMs, size, etag: `"${createHash('sha256').update(body).digest('base64url')}"` };
+  files.set(path, file);
+  return file;
 }
 
 /**
@@ -65,10 +79,15 @@ export async function createShareServer({ port = 41730, token, hostToken = rando
       return;
     }
     try {
-      const body = await readFile(path);
+      const { body, etag } = await load(path);
+      const page = extname(path) === '.html';
+      if (!page && request.headers['if-none-match'] === etag) { response.writeHead(304, { 'cache-control': 'no-cache', etag }).end(); return; }
       response.writeHead(200, {
         'content-type': types[extname(path)] ?? 'application/octet-stream',
-        'cache-control': extname(path) === '.html' ? 'no-store' : 'public, max-age=300',
+        'content-length': body.length,
+        // Browsers keep scripts and fonts but ask every time: after an update of CHDSS a page must
+        // never run with the scripts of the version before.
+        ...(page ? { 'cache-control': 'no-store' } : { 'cache-control': 'no-cache', etag }),
         'x-content-type-options': 'nosniff',
         'referrer-policy': 'no-referrer',
         'content-security-policy': "default-src 'self'; connect-src 'self' ws: wss: https:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'"

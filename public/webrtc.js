@@ -33,11 +33,18 @@ export async function tuneSender(sender, options = {}) {
     parameters.degradationPreference = degradationFor(sender.track.contentHint);
     if (options.maxBitrate) encoding.maxBitrate = options.maxBitrate;
     if (options.maxFramerate) encoding.maxFramerate = options.maxFramerate;
+    if (options.scale) encoding.scaleResolutionDownBy = options.scale;
   } else if (sender.track.kind === 'audio') {
     sender.track.contentHint = 'music';
     encoding.maxBitrate = 192_000;
   }
   await sender.setParameters(parameters);
+}
+
+/** Offers the codecs in this order. A browser that refuses the order still negotiates its own. */
+export function preferCodecs(transceiver, codecs) {
+  if (!codecs?.length || typeof transceiver?.setCodecPreferences !== 'function') return false;
+  try { transceiver.setCodecPreferences(codecs); return true; } catch { return false; }
 }
 
 const AUDIO_HEADROOM_KBPS = 256;

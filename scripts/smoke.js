@@ -64,14 +64,16 @@ try {
   await host.exposeFunction('testCreateRelay', () => sessionRequest('POST'));
   await host.exposeFunction('testEndRelay', () => sessionRequest('DELETE'));
   await host.addInitScript(({ token, hostToken, url }) => {
-    let audioCallback, audioTimer, captureNumber = 0;
+    let audioPort, audioTimer, captureNumber = 0;
     window.chdss = {
       details: async () => ({ hostToken, viewerUrls: [url + '/#' + token], platform: 'darwin', screenPermission: 'granted' }),
       sources: async () => [{ id: 'synthetic-screen', name: 'Synthetic test screen' }], selectSource: async () => {},
-      onAudio: callback => { audioCallback = callback; return () => { audioCallback = null; }; },
       onAudioFailure: () => () => {},
       startAudio: async () => {
         const captureId = `synthetic-${++captureNumber}`;
+        // Like the desktop bridge: audio has a port of its own.
+        const { port1, port2 } = new MessageChannel(); audioPort = port1; audioPort.start();
+        window.postMessage({ chdss: 'audio-port', captureId }, location.origin, [port2]);
         let phase = 0;
         clearInterval(audioTimer);
         audioTimer = setInterval(() => {
@@ -80,7 +82,7 @@ try {
             const value = 0.15 * Math.sin(phase++ * 2 * Math.PI * 440 / 48000);
             samples[frame * 2] = value; samples[frame * 2 + 1] = value;
           }
-          audioCallback?.({ captureId, samples: new Uint8Array(samples.buffer) });
+          audioPort.postMessage(new Uint8Array(samples.buffer));
         }, 20);
         return { captureId, sampleRate: 48000, channels: 2, scope: 'display' };
       },

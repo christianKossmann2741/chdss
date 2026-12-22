@@ -326,6 +326,13 @@ export function createViewer(env = globalThis, options = {}) {
     unlock('Session left'); $('joinError').textContent = '';
     try { await old?.disconnect(); } catch { /* Local credentials/media are already cleared. */ }
   }
+  /** Fetched while the password is being typed, so that joining does not wait for the download. */
+  let sdk;
+  function loadSDK() {
+    sdk ??= (options.loadSDK || (() => import('./vendor/livekit-client.js')))();
+    sdk.catch(() => { sdk = undefined; }); // A failed download is tried again when joining.
+    return sdk;
+  }
   async function join(event) {
     event?.preventDefault();
     if (mode !== 'relay' || disposed || $('joinButton').disabled) return;
@@ -341,9 +348,8 @@ export function createViewer(env = globalThis, options = {}) {
       if (!response.ok) throw new Error(response.status === 429 ? 'Too many attempts. Wait a moment, then try again.' : response.status === 401 || response.status === 403 ? 'That password was not accepted. Check with your host.' : 'The session is unavailable. Ask your host to start a new one.');
       const credentials = await response.json();
       if (typeof credentials.token !== 'string' || !credentials.token || typeof credentials.url !== 'string' || !/^wss:\/\//i.test(credentials.url)) throw new Error('The relay returned an invalid connection. Contact your host.');
-      const sdk = await (options.loadSDK || (() => import('./vendor/livekit-client.js')))();
+      const { Room, RoomEvent } = await loadSDK();
       if (attempt !== generation || disposed) return;
-      const { Room, RoomEvent } = sdk;
       current = room = new Room({ adaptiveStream: false, dynacast: true });
       const active = () => room === current && attempt === generation && !disposed;
       current.on(RoomEvent.TrackSubscribed, track => { if (active() && track.mediaStreamTrack) addTrack(track.mediaStreamTrack); });
@@ -501,6 +507,7 @@ export function createViewer(env = globalThis, options = {}) {
     if (action) { event.preventDefault(); activity(); return action(); }
   });
   on($('joinForm'), 'submit', join);
+  on($('joinPassword'), 'input', () => { loadSDK().catch(() => {}); });
   on($('logoutButton'), 'click', leaveRelay);
   function retryLan() {
     env.clearTimeout(reconnectTimer); const old = socket; socket = null; old?.close(); resetPeer();

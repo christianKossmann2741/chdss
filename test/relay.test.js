@@ -133,6 +133,16 @@ test('viewer HUD module and bundled fonts are served same-origin with a font-onl
   const f = await fixture(t, { publicDir: dir });
   const hud = await f.request('/hud.js');
   assert.equal(hud.status, 200);
+  // Kept by the browser, but always confirmed: a repeat visit transfers no script, font or SDK.
+  assert.equal(hud.headers.get('cache-control'), 'no-cache');
+  const etag = hud.headers.get('etag');
+  assert.match(etag, /^"[\w-]{43}"$/);
+  for (const tag of [etag, `W/${etag}`, `"other", ${etag}`]) {
+    const repeat = await f.request('/hud.js', { headers: { 'If-None-Match': tag } });
+    assert.equal(repeat.status, 304);
+    assert.equal(await repeat.text(), '');
+  }
+  assert.equal((await f.request('/hud.js', { headers: { 'If-None-Match': '"other"' } })).status, 200);
   assert.match(hud.headers.get('content-type'), /text\/javascript/);
   const font = await f.request('/vendor/fonts/plex-mono-400.woff2');
   assert.equal(font.status, 200);

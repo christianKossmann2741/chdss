@@ -44,6 +44,7 @@
     "appId": "com.christiankossmann.chdss",
     "productName": "CHDSS",
     "asar": true,
+    "electronLanguages": ["en-US", "en"],
     "artifactName": "CHDSS-${version}-Windows-Portable.${ext}",
     "files": [
       "src/**/*",

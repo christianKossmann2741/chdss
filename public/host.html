@@ -6,6 +6,8 @@
   <meta name="color-scheme" content="dark">
   <title>CHDSS — Broadcast Studio</title>
   <link rel="stylesheet" href="./styles.css">
+  <link rel="modulepreload" href="./hud.js">
+  <link rel="modulepreload" href="./webrtc.js">
 </head>
 <body class="host-page">
   <div class="fx-sweep" aria-hidden="true"></div>
@@ -93,10 +95,10 @@
           <div class="spec-head"><span>02 · Spec · Feed 01</span><span class="tag signal">WebRTC</span></div>
           <p id="specTitle" class="spec-title">Balanced</p>
           <div class="spec-rows">
-            <label class="spec-row"><span>Preset</span><select id="preset"><option value="balanced">Balanced</option><option value="motion">Motion</option><option value="detail">Detail</option><option value="economy">Economy</option></select></label>
+            <label class="spec-row"><span>Preset</span><select id="preset"><option value="balanced">Balanced</option><option value="motion">Motion</option><option value="ultra">Ultra</option><option value="detail">Detail</option><option value="economy">Economy</option></select></label>
             <label class="spec-row"><span>Resolution</span><select id="quality"><option value="1080">1080p</option><option value="1440">1440p</option><option value="720">720p</option><option value="native">Native</option></select></label>
             <label class="spec-row"><span>Frame rate</span><select id="frameRate"><option value="30">30 fps</option><option value="60">60 fps</option></select></label>
-            <label class="spec-row"><span>Bitrate cap</span><select id="bitrate"><option value="8000000">8 Mbps</option><option value="12000000">12 Mbps</option><option value="5000000">5 Mbps</option><option value="2500000">2.5 Mbps</option></select></label>
+            <label class="spec-row"><span>Bitrate cap</span><select id="bitrate"><option value="8000000">8 Mbps</option><option value="12000000">12 Mbps</option><option value="20000000">20 Mbps</option><option value="35000000">35 Mbps</option><option value="5000000">5 Mbps</option><option value="2500000">2.5 Mbps</option></select></label>
           </div>
           <div class="spec-foot">
             <div class="care" aria-label="Private, encrypted, no tracking, filtered audio">

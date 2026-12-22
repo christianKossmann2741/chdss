@@ -70,6 +70,20 @@ export function createRelayServer(options) {
   const publicDir = resolve(options.publicDir ?? fileURLToPath(new URL('../public', import.meta.url)));
   const staticFiles = new Set(['/index.html', '/styles.css', '/viewer.js', '/webrtc.js', '/hud.js', '/vendor/livekit-client.js', '/vendor/livekit-client.esm.js',
     ...['plex-mono-400', 'plex-mono-500', 'plex-mono-600', 'inter-tight-500', 'inter-tight-700', 'instrument-serif-400', 'instrument-serif-400-italic'].map(name => `/vendor/fonts/${name}.woff2`)]);
+  // The files are part of the image and never change while it runs: each is read once. Browsers keep
+  // them too and only ask whether they are still current, which matters for the fonts and the SDK.
+  const assets = new Map();
+  async function asset(name) {
+    const known = assets.get(name);
+    if (known) return known;
+    const root = await realpath(publicDir);
+    const file = resolve(root, '.' + name);
+    if (await realpath(file) !== file) throw fail(404, 'Not found');
+    const content = await readFile(file);
+    const loaded = { content, etag: `"${hash(content).toString('base64url')}"`, type: { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.woff2': 'font/woff2' }[extname(file)] };
+    assets.set(name, loaded);
+    return loaded;
+  }
   const securityHeaders = {
     'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' wss: https:; media-src 'self' blob:; img-src 'self' data:; font-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
     'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Cache-Control': 'no-store',
@@ -175,17 +189,21 @@ export function createRelayServer(options) {
           return send(200, { url: livekitUrl, room: active.room, token: await token(identity, false) });
         });
       }
-      const asset = path === '/' ? '/index.html' : path;
-      if (['GET', 'HEAD'].includes(req.method) && staticFiles.has(asset)) {
-        try {
-          const root = await realpath(publicDir);
-          const file = resolve(root, '.' + asset);
-          if (await realpath(file) !== file) return send(404, { error: 'Not found' });
-          const content = await readFile(file);
-          const type = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.woff2': 'font/woff2' }[extname(file)];
-          res.writeHead(200, { 'Content-Type': type, 'Content-Length': content.length });
-          return res.end(req.method === 'HEAD' ? undefined : content);
-        } catch { return send(404, { error: 'Not found' }); }
+      const name = path === '/' ? '/index.html' : path;
+      if (['GET', 'HEAD'].includes(req.method) && staticFiles.has(name)) {
+        let file;
+        try { file = await asset(name); } catch { return send(404, { error: 'Not found' }); }
+        const headers = { 'Content-Type': file.type, 'Content-Length': file.content.length };
+        if (name !== '/index.html') {
+          Object.assign(headers, { 'Cache-Control': 'no-cache', ETag: file.etag });
+          // A proxy that compresses marks the tag as weak.
+          if ((req.headers['if-none-match'] ?? '').split(',').some(tag => tag.trim().replace(/^W\//, '') === file.etag)) {
+            res.writeHead(304, { 'Cache-Control': 'no-cache', ETag: file.etag });
+            return res.end();
+          }
+        }
+        res.writeHead(200, headers);
+        return res.end(req.method === 'HEAD' ? undefined : file.content);
       }
       send(404, { error: 'Not found' });
     } catch (error) { send([400, 408, 413, 415].includes(error.status) ? error.status : 503, { error: [400, 408, 413, 415].includes(error.status) ? error.message : 'Relay unavailable' }); }

@@ -23,7 +23,8 @@ test('native PCM is framed into bounded stereo blocks with a capture identifier'
     const [packet] = await once(audio, 'data');
     assert.equal(ready.sampleRate, 48000);
     assert.equal(packet.captureId, ready.captureId);
-    assert.equal(packet.samples.byteLength, 7680);
+    assert.equal(packet.samples.byteLength, 3840, 'audio is passed on every 10 ms');
+    assert.equal(packet.samples.buffer.byteLength, 3840, 'a packet owns its memory, so sending it copies nothing else');
     assert.equal(new DataView(packet.samples.buffer, packet.samples.byteOffset).getFloat32(0, true), 0.25);
   } finally { await audio.stop(); }
 });

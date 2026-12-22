@@ -1,4 +1,5 @@
-import { connectionPolicy, preferOpusStereo, tuneSender, withStartBitrate } from './webrtc.js';
+import { connectionPolicy, preferCodecs, preferOpusStereo, tuneSender, withStartBitrate } from './webrtc.js';
+import { EncoderGovernor, SenderHealth, codecFamily, rankCodecs, withoutFamilies } from './codecs.js';
 import { captureOptions, presets, relayOrigin, validateCapture } from './broadcast.js';
 import { RelayPublisher } from './remote.js';
 import { FilteredAudio } from './filtered-audio.js';
@@ -14,8 +15,12 @@ let stream;
 let filteredAudio;
 let shareGeneration = 0;
 let audioLabel = 'Filtered audio';
-let meterContext;
-let meterFrame;
+// The codecs this computer sends, best first, and what went wrong with some of them in this session.
+let videoCodecs = [];
+const failedCodecs = new Set();
+const refusedCodecs = new Map();
+let activeCodec = '';
+let governor;
 const $ = id => document.getElementById(id);
 let starting = false;
 let stopping = false;
@@ -105,11 +110,18 @@ function updateViewerCount() {
   $('uplinkN').textContent = `N = ${peers.size + remote.viewers}`;
 }
 
+/** The chosen quality, less what this computer cannot keep up with at the moment. */
+function videoTuning() {
+  const { fps, scale } = governor?.step ?? { fps: settings().fps, scale: 1 };
+  return { maxBitrate: settings().bitrate, maxFramerate: fps, ...(governor ? { scale } : {}) };
+}
+
 async function createPeer(viewerId) {
   if (!stream || peers.has(viewerId)) return;
   waitingViewers.delete(viewerId);
   const peer = new RTCPeerConnection(connectionPolicy());
   peer.pendingCandidates = [];
+  peer.health = new SenderHealth();
   peers.set(viewerId, peer);
   updateViewerCount();
   diag(`viewer ${shortId(viewerId)}: connecting`);
@@ -121,10 +133,13 @@ async function createPeer(viewerId) {
     if (['failed', 'closed'].includes(peer.connectionState)) removePeer(viewerId);
   };
   for (const track of stream.getTracks()) {
-    const sender = peer.addTrack(track, stream);
-    await tuneSender(sender, track.kind === 'video' ? { maxBitrate: Number($('bitrate').value), maxFramerate: Number($('frameRate').value) } : {});
+    const transceiver = peer.addTransceiver(track, { direction: 'sendonly', streams: [stream] });
+    if (track.kind === 'video') preferCodecs(transceiver, withoutFamilies(videoCodecs, new Set([...failedCodecs, ...refusedCodecs.get(viewerId) ?? []])));
+    await tuneSender(transceiver.sender, track.kind === 'video' ? videoTuning() : {});
   }
   const offer = preferOpusStereo(await peer.createOffer());
+  // The viewer may have left, or sharing may have stopped, while the offer was prepared.
+  if (peers.get(viewerId) !== peer) return;
   await peer.setLocalDescription(offer);
   send({ type: 'signal', viewerId, payload: { description: peer.localDescription } });
 }
@@ -133,8 +148,52 @@ function removePeer(viewerId) {
   peers.get(viewerId)?.close();
   peers.delete(viewerId);
   senderHistory.delete(viewerId);
+  refusedCodecs.delete(viewerId);
   waitingViewers.delete(viewerId);
   updateViewerCount();
+}
+
+/** Orders the codecs for the chosen quality. Asking takes a moment, so it happens once per broadcast. */
+async function chooseCodecs() {
+  failedCodecs.clear();
+  refusedCodecs.clear();
+  governor = new EncoderGovernor(settings());
+  const { height, fps, bitrate, hint } = settings();
+  const lines = Number.isFinite(height) ? height : Math.round(screen.height * devicePixelRatio);
+  try {
+    const ranked = await rankCodecs(RTCRtpSender.getCapabilities('video')?.codecs ?? [], { width: Math.round(lines * 16 / 9), height: lines, fps, bitrate, hint });
+    videoCodecs = ranked.codecs;
+    note(`video codecs in order: ${[...new Set(ranked.codecs.map(codecFamily))].filter(name => ['h265', 'h264', 'av1', 'vp9', 'vp8'].includes(name)).join(', ')}; hardware: ${[...new Set(ranked.hardware)].join(', ') || 'none'}`);
+  } catch (error) { videoCodecs = []; note(`video codecs keep the browser's order: ${error.message}`); }
+}
+
+/**
+ * A codec that produces nothing, or that a viewer cannot decode, is replaced while on air. Uses the
+ * statistics `sampleUplink` has just collected.
+ */
+async function checkViewers() {
+  let slowest = 0;
+  for (const [viewerId, peer] of [...peers]) {
+    if (peer.connectionState !== 'connected') continue;
+    const symptom = peer.health.observe(peer.reports);
+    slowest = Math.max(slowest, peer.health.encodeMs ?? 0);
+    activeCodec = peer.health.codec ? `${peer.health.codec.toUpperCase()}${peer.health.hardware ? ' · hardware' : ''}` : activeCodec;
+    if (!symptom || !peer.health.codec || peers.get(viewerId) !== peer) continue;
+    note(`viewer ${shortId(viewerId)}: ${peer.health.codec} ${symptom === 'stalled' ? 'produced no pictures on this computer' : 'was not decoded by the viewer'}; trying the next codec`);
+    if (symptom === 'stalled') failedCodecs.add(peer.health.codec);
+    else refusedCodecs.set(viewerId, new Set([...refusedCodecs.get(viewerId) ?? [], peer.health.codec]));
+    const refused = refusedCodecs.get(viewerId);
+    removePeer(viewerId);
+    if (refused) refusedCodecs.set(viewerId, refused);
+    try { await createPeer(viewerId); } catch (error) { removePeer(viewerId); diag(`viewer ${shortId(viewerId)}: could not restart (${error.message})`); }
+  }
+  const before = governor?.level;
+  if (!governor?.observe(slowest)) return;
+  const { fps, scale } = governor.step;
+  note(governor.level > before ? `the video encoder fell behind (${Math.round(slowest)} ms per frame): now sending ${fps} fps${scale > 1 ? ` at 1/${scale} size` : ''}` : `the video encoder keeps up again: now sending ${fps} fps${scale > 1 ? ` at 1/${scale} size` : ''}`);
+  await Promise.all([...peers.values()].map(async peer => {
+    for (const sender of peer.getSenders()) if (sender.track?.kind === 'video') await tuneSender(sender, videoTuning()).catch(() => {});
+  }));
 }
 
 async function handleSignal(message) {
@@ -179,35 +238,37 @@ function connect() {
   };
 }
 
-function startMeter(audioTrack) {
-  meterContext = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
-  const source = meterContext.createMediaStreamSource(new MediaStream([audioTrack]));
-  const analyser = meterContext.createAnalyser();
-  analyser.fftSize = 512;
-  source.connect(analyser);
-  const samples = new Float32Array(analyser.fftSize);
-  let last = 0;
-  const draw = now => {
-    meterFrame = requestAnimationFrame(draw);
-    if (now - last < 50) return;
-    last = now;
-    analyser.getFloatTimeDomainData(samples);
-    let peak = 0;
-    for (const sample of samples) peak = Math.max(peak, Math.abs(sample));
-    meterPeak = Math.max(meterPeak, peak);
-    // Perceptual curve so quiet program audio is still visibly alive.
-    const level = audioTrack.enabled ? Math.min(1, Math.sqrt(peak) * 1.15) : 0;
-    meter.push(level);
-    miniMeter.push(level);
-  };
-  meterFrame = requestAnimationFrame(draw);
+/** The loudest sample of the last twentieth of a second, measured by the audio thread itself. */
+function showLevel(peak) {
+  meterPeak = Math.max(meterPeak, peak);
+  if (asleep || !stream) return;
+  // Perceptual curve so quiet program audio is still visibly alive.
+  const level = stream.getAudioTracks()[0]?.enabled ? Math.min(1, Math.sqrt(peak) * 1.15) : 0;
+  meter.push(level);
+  miniMeter.push(level);
+}
+
+/**
+ * The studio's own screen costs graphics time that a game or a video call on this computer needs more.
+ * In the background its decorations stand still; minimised or hidden it draws nothing at all. What
+ * viewers receive does not pass through here.
+ */
+let asleep = false;
+function setWindowState(state) {
+  document.body.classList.toggle('resting', state !== 'active');
+  if (asleep === (state === 'hidden')) return;
+  asleep = state === 'hidden';
+  diag(`studio window ${asleep ? 'is out of sight: its preview and meters are paused' : 'is back: preview and meters resume'}`);
+  $('preview').srcObject = asleep ? null : stream ?? null;
+  filteredAudio?.setLevels(!asleep || diagnosing);
+  if (!asleep) void heartbeat();
 }
 
 /** Measures actual bytes leaving this machine across LAN peers and the relay upload. */
 async function sampleUplink() {
   const counters = new Map();
   await Promise.all([...peers].map(async ([viewerId, peer]) => {
-    try { (await peer.getStats()).forEach(report => { if (report.type === 'outbound-rtp') counters.set(`${viewerId}:${report.id}`, report.bytesSent ?? 0); }); } catch { /* Stats are optional. */ }
+    try { peer.reports = await peer.getStats(); peer.reports.forEach(report => { if (report.type === 'outbound-rtp') counters.set(`${viewerId}:${report.id}`, report.bytesSent ?? 0); }); } catch { /* Stats are optional. */ }
   }));
   try { for (const [id, bytes] of await remote.bytesSent()) counters.set(`relay:${id}`, bytes); } catch { /* Stats are optional. */ }
   const now = performance.now();
@@ -277,13 +338,15 @@ async function pulse() {
     const fidelity = actual.frameRate ? Math.min(0.99, actual.frameRate / Number($('frameRate').value)) : 0;
     $('lockTag').textContent = `Lock ${fidelity.toFixed(2)}`;
     await sampleUplink();
-    uplinkChart.push(uplinkRate);
+    await checkViewers();
+    if (!asleep) uplinkChart.push(uplinkRate);
     if (diagnosing && ++beats % 5 === 0) await reportProgress();
   } else {
     $('elapsed').textContent = clock();
     $('timecodeLabel').textContent = 'Local';
     uplinkRate = 0;
   }
+  if (asleep) return;
   $('uplinkValue').textContent = groupDigits(uplinkRate / 1000);
   const lan = $('networkAdapter').selectedOptions[0]?.textContent?.split(' · ')[0] ?? '—';
   const actual = live ? stream.getVideoTracks()[0]?.getSettings() ?? {} : {};
@@ -293,10 +356,11 @@ async function pulse() {
     ['Viewers', `${viewerTotal()} · LAN ${peers.size + waitingViewers.size} · NET ${remote.viewers}`],
     ['Source', $('source').selectedOptions[0]?.textContent ?? '—'],
     ['Capture', live ? `${actual.width ?? '—'}×${actual.height ?? '—'} @ ${Math.round(actual.frameRate ?? 0)} fps` : `${Number.isFinite(height) ? `${height}p` : 'native'} @ ${fps} fps`],
+    ...(live && governor?.level ? [['Encoder', `Busy · eased to ${governor.step.fps} fps${governor.step.scale > 1 ? ` · 1/${governor.step.scale} size` : ''}`, 'hot']] : []),
     ['Uplink', live ? formatBitrate(uplinkRate) : 'idle', live && uplinkRate ? 'hot' : ''],
     ['Cap', formatBitrate(Number($('bitrate').value))],
     ['Audio', live ? $('audioStatus').textContent : $('includeAudio').checked ? 'Filtered · armed' : 'Video only'],
-    ['Codec', 'Opus 48k stereo · FEC'],
+    ['Codec', `${live && activeCodec ? `${activeCodec} + ` : ''}Opus 48k stereo`],
     ['LAN', lan],
     ['Relay', relaySessionOpen ? relayHost : 'Offline', relaySessionOpen ? 'hot' : ''],
     ['Pairing', '192-bit · rotates each launch'],
@@ -323,9 +387,7 @@ async function stopShare(reason) {
   stream = null;
   for (const id of [...peers.keys()]) { removePeer(id); waitingViewers.add(id); }
   updateViewerCount();
-  cancelAnimationFrame(meterFrame);
-  meterContext?.close().catch(() => {});
-  meterContext = null;
+  activeCodec = '';
   meter.clear();
   miniMeter.clear();
   uplinkChart.clear();
@@ -368,6 +430,7 @@ async function startShare() {
   let captured;
   try {
     diag(`starting: ${$('source').value.split(':')[0]} source, preset ${$('preset').value}, ${$('quality').value === 'native' ? 'native resolution' : `${$('quality').value}p`} at ${$('frameRate').value} fps, cap ${$('bitrate').value} bps, audio ${$('includeAudio').checked ? 'on' : 'off'}`);
+    const choosing = chooseCodecs();
     await window.chdss.selectSource($('source').value);
     captured = await navigator.mediaDevices.getDisplayMedia(captureOptions(settings(), false));
     diag('screen capture granted');
@@ -376,6 +439,7 @@ async function startShare() {
       setRoute({ source: 'done', capture: 'done', audio: 'active' }, 'Opening filtered audio…');
       const audio = new FilteredAudio(window.chdss, {
         onFailure: message => { void stopShare(`audio failed: ${message}`); setError(`Sharing stopped: ${message}`); },
+        onLevel: showLevel,
         onBuffer: report => {
           $('audioBuffer').textContent = `Buffer ≈ ${report.ms} ms`;
           heard = { reports: heard.reports + 1, frames: heard.frames + (report.receivedFrames ?? 0), peak: Math.max(heard.peak, report.peak ?? 0), last: report };
@@ -394,6 +458,7 @@ async function startShare() {
       captured.addTrack(result.track);
       audioLabel = result.scope === 'application' ? 'Selected application' : 'Screen · Discord excluded';
     }
+    await choosing;
     if (generation !== shareGeneration || captured.getVideoTracks()[0].readyState === 'ended') { captured.getTracks().forEach(track => track.stop()); return; }
     const { audioTrack, videoTrack } = validateCapture(captured, $('includeAudio').checked);
     stream = captured;
@@ -402,7 +467,8 @@ async function startShare() {
     // Without this notice an ended capture looked like the app had simply stopped on its own.
     videoTrack.onended = () => { void stopShare('the screen or window capture ended'); setError('Sharing stopped: the screen or window capture ended. The window was closed, or the system stopped the capture. Start the broadcast again.'); };
     if (audioTrack) audioTrack.onended = () => { void stopShare('the filtered audio track ended'); setError('Sharing stopped because filtered audio ended. Restart sharing.'); };
-    $('preview').srcObject = stream;
+    $('preview').srcObject = asleep ? null : stream;
+    filteredAudio?.setLevels(!asleep || diagnosing);
     $('previewFrame').classList.add('has-video');
     $('previewEmpty').classList.add('hidden');
     $('shareButton').classList.add('hidden');
@@ -416,7 +482,6 @@ async function startShare() {
     $('muteAudio').disabled = !audioTrack;
     $('muteAudio').textContent = 'Mute';
     $('muteAudio').setAttribute('aria-pressed', 'false');
-    if (audioTrack) { try { startMeter(audioTrack); } catch { /* Meter failure must not stop capture. */ } }
     await window.chdss.setSharing(true);
     if (!stream) return;
     const actual = videoTrack.getSettings();
@@ -603,6 +668,7 @@ async function initialize() {
   window.chdss.onCommand(command => {
     if (command === 'refresh-sources') void refreshSources();
     if (command === 'toggle-sharing') void (stream ? stopShare('by the host (shortcut)') : startShare());
+    if (command.startsWith('window-')) setWindowState(command.slice('window-'.length));
   });
   addEventListener('resize', () => uplinkChart.draw());
   setInterval(() => { void heartbeat(); }, 1000);

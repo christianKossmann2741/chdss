@@ -441,6 +441,9 @@ input[type="range"]::-moz-range-thumb { width: 10px; height: 10px; border: 0; bo
 }
 @media (hover: none) { .volume-control { display: none; } }
 
+/* The studio in the background: nothing decorative may keep the graphics chip awake. */
+.resting *, .resting *::before, .resting *::after, .resting::before, .resting::after { animation-play-state: paused !important; }
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; }
   .ticker-track { animation: none; }

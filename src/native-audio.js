@@ -9,6 +9,9 @@ export function audioHelperPath({ packaged = false, resourcesPath, platform = pr
   return packaged ? join(resourcesPath, 'native', executable) : fileURLToPath(new URL(`../native/bin/${platform}-${arch}/${executable}`, import.meta.url));
 }
 
+/** Audio is passed on in steps of 10 ms: the Windows helper's own block size, half of a macOS buffer. */
+const PACKET_BYTES = 480 * 2 * 4;
+
 const cancelled = () => new Error('Audio capture startup cancelled.');
 
 /**
@@ -122,12 +125,14 @@ export class NativeAudioCapture extends EventEmitter {
       });
       child.stdout.on('data', chunk => {
         if (!current() || failed || !ready) return;
-        // 20 ms packets; chunks may split a float or contain many packets.
+        // Chunks may split a float or contain many packets.
         const bytes = pending.length ? Buffer.concat([pending, chunk]) : chunk;
         let offset = 0;
-        while (offset + 7680 <= bytes.length) {
-          this.emit('data', { captureId, samples: Uint8Array.from(bytes.subarray(offset, offset + 7680)) });
-          offset += 7680;
+        while (offset + PACKET_BYTES <= bytes.length) {
+          const samples = new Uint8Array(PACKET_BYTES); // Its own memory: only this packet is sent on.
+          samples.set(bytes.subarray(offset, offset + PACKET_BYTES));
+          this.emit('data', { captureId, samples });
+          offset += PACKET_BYTES;
         }
         pending = Buffer.from(bytes.subarray(offset));
       });

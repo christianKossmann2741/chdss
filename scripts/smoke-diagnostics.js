@@ -14,22 +14,24 @@ try {
   const host = await context.newPage();
   host.on('pageerror', error => failures.push(error.message));
   await host.addInitScript(({ url }) => {
-    let audioCallback, timer, number = 0, captureId;
+    let audioPort, timer, number = 0, captureId;
     window.sessionLog = [];
     window.chdss = {
       details: async () => ({ hostToken: 'diagnostics-smoke-host', version: '0.0.0-smoke', viewerUrls: [url + '/#diagnostics-smoke-viewer'], platform: 'win32', screenPermission: 'granted', diagnostics: 'C:\\Tools\\CHDSS-Logs\\CHDSS-session-smoke.log' }),
       log: async message => { window.sessionLog.push(String(message)); },
       sources: async () => [{ id: 'screen:0:0', name: 'Test display' }],
       selectSource: async () => {}, setSharing: async () => {}, copy: async () => {}, openPermissions: async () => {}, onCommand: () => {},
-      onAudio: callback => { audioCallback = callback; return () => { audioCallback = null; }; },
       onAudioFailure: () => () => {}, onAudioStatus: () => () => {},
       startAudio: async () => {
         captureId = `fixture-${++number}`;
+        // Like the desktop bridge: audio has a port of its own.
+        const { port1, port2 } = new MessageChannel(); audioPort = port1; audioPort.start();
+        window.postMessage({ chdss: 'audio-port', captureId }, location.origin, [port2]);
         let phase = 0;
         timer = setInterval(() => {
           const pcm = new Float32Array(1920);
           for (let n = 0; n < 960; n++) { const value = Math.sin(phase++ * 2 * Math.PI * 440 / 48000) * 0.2; pcm[n * 2] = value; pcm[n * 2 + 1] = value; }
-          audioCallback?.({ captureId, samples: new Uint8Array(pcm.buffer) });
+          audioPort.postMessage(new Uint8Array(pcm.buffer));
         }, 20);
         return { captureId, sampleRate: 48000, channels: 2, scope: 'display' };
       },

@@ -47,6 +47,8 @@ export class RelayPublisher {
           source: track.kind === 'video' ? Track.Source.ScreenShare : Track.Source.ScreenShareAudio,
           // LiveKit ignores videoEncoding for screen shares and falls back to 2.5 Mbps at 15 fps;
           // screenShareEncoding is the option that carries the chosen quality (and its start bitrate).
+          // VP8 on purpose: VP9 fell to 12-22 fps here whenever a page scrolled, and LiveKit negotiates
+          // H.264 only in the profile that Chromium encodes in software.
           videoCodec: 'vp8', simulcast: false,
           screenShareEncoding: { maxBitrate: bitrate, maxFramerate: fps, priority: 'high' },
           videoEncoding: { maxBitrate: bitrate, maxFramerate: fps, priority: 'high' },

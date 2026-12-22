@@ -10,7 +10,7 @@ const share = await createShareServer({ port: 0, token: 'preview-viewer', hostTo
 const { version } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
 
 const mock = `(() => {
-  let audioCallback, failureCallback, timer, number = 0, captureId;
+  let audioPort, failureCallback, timer, number = 0, captureId;
   const origin = location.origin;
   window.chdss = {
     details: async () => ({ hostToken: 'preview-host', version: ${JSON.stringify(version)}, platform: 'darwin', screenPermission: 'granted',
@@ -18,16 +18,18 @@ const mock = `(() => {
       viewerUrls: [origin + '/#preview-viewer'] }),
     sources: async () => [{ id: 'screen:0:0', name: 'Built-in Retina Display' }, { id: 'window:123:0', name: 'Figma — CHDSS 3 Studio' }],
     selectSource: async () => {}, setSharing: async () => {}, copy: async text => navigator.clipboard?.writeText(text).catch(() => {}), openPermissions: async () => {}, onCommand: () => {},
-    onAudio: callback => { audioCallback = callback; return () => { audioCallback = null; }; },
     onAudioFailure: callback => { failureCallback = callback; return () => { failureCallback = null; }; },
     startAudio: async source => {
       captureId = 'preview-' + (++number);
+      // Like the desktop bridge: audio has a port of its own.
+      const { port1, port2 } = new MessageChannel(); audioPort = port1; audioPort.start();
+      window.postMessage({ chdss: 'audio-port', captureId }, location.origin, [port2]);
       let phase = 0;
       timer = setInterval(() => {
         const pcm = new Float32Array(1920);
         const swell = 0.08 + 0.14 * Math.abs(Math.sin(performance.now() / 700));
         for (let n = 0; n < 960; n++) { const value = Math.sin(phase++ * 2 * Math.PI * 220 / 48000) * swell; pcm[n * 2] = value; pcm[n * 2 + 1] = value; }
-        audioCallback?.({ captureId, samples: new Uint8Array(pcm.buffer) });
+        audioPort.postMessage(new Uint8Array(pcm.buffer));
       }, 20);
       return { captureId, sampleRate: 48000, channels: 2, scope: source.startsWith('window:') ? 'application' : 'display' };
     },

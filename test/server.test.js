@@ -151,3 +151,19 @@ test('the regular build neither asks for viewer reports nor accepts them', async
   assert.equal((await nextMessage(viewer)).code, 'bad-message');
   viewer.close();
 });
+
+test('scripts are kept by the browser but confirmed on every visit; pages are never kept', async t => {
+  const share = await createShareServer({ port: 0, token: 'viewer-secret', host: '127.0.0.1' });
+  t.after(() => share.close());
+  const script = await fetch(`${share.localUrl}/viewer.js`);
+  assert.equal(script.headers.get('cache-control'), 'no-cache');
+  const etag = script.headers.get('etag');
+  assert.equal(Number(script.headers.get('content-length')), (await script.arrayBuffer()).byteLength);
+  const again = await fetch(`${share.localUrl}/viewer.js`, { headers: { 'if-none-match': etag } });
+  assert.equal(again.status, 304);
+  assert.equal((await fetch(`${share.localUrl}/viewer.js`, { headers: { 'if-none-match': '"older version"' } })).status, 200);
+  const page = await fetch(`${share.localUrl}/`);
+  assert.equal(page.headers.get('cache-control'), 'no-store');
+  assert.equal(page.headers.get('etag'), null);
+  assert.equal((await fetch(`${share.localUrl}/vendor`)).status, 404, 'a folder is not a file');
+});
